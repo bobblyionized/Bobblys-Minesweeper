@@ -3,13 +3,31 @@ import { BADGES, SKY_UNLOCKS, WIN_EFFECTS, skyUnlocked, type Profile, type Setti
 import { SKIES } from '../three/sky';
 import { flagPreview, skyPreview } from '../three/previews';
 import { icon } from './icons';
+import type { RoomListing } from '../net';
+
+export interface ServersView {
+  kind: 'solo' | 'online';
+  room: string;
+  region: string;
+  players: number;
+  age: number;
+  theme: string;
+  rooms: RoomListing[] | null;
+  error: boolean;
+}
 
 export interface MenuHooks {
   profile(): Profile;
   save(): void;
   applySettings(): void;
   resetProgress(): void;
-  server(): { age: number; theme: string };
+  servers(): ServersView;
+  refreshServers(): void;
+  joinRoom(id: string): void;
+  quickPlay(): void;
+  createPrivate(): void;
+  joinCode(code: string): void;
+  playSolo(): void;
   click(): void;
 }
 
@@ -94,6 +112,7 @@ export class Menu {
     this.isOpen = true;
     this.el.style.display = '';
     this.render();
+    if (this.tab === 'Servers') this.h.refreshServers();
   }
 
   close() {
@@ -215,20 +234,43 @@ export class Menu {
   }
 
   private serversBody() {
-    const s = this.h.server();
+    const s = this.h.servers();
+    const cur = s.kind === 'solo' ? 'Sky Island (Solo)' : s.room.startsWith('p-') ? `Private server (code ${esc(s.room.slice(2))})` : `Server ${esc(s.room.slice(2))}`;
+    const list = s.rooms === null
+      ? `<p class="m-note">${s.error ? 'Could not reach the online servers.' : 'Looking for servers...'}</p>`
+      : s.rooms.length === 0 ? '<p class="m-note">No public servers are running. Quick Play starts a new one.</p>'
+      : s.rooms.map(r => `<div class="m-row srv"><span>Server ${esc(r.id.slice(2))}</span><span>${r.n} / 5</span><span>${r.phase === 'round' ? 'In a round' : 'Lobby'}${r.region ? ' &middot; ' + esc(r.region) : ''}</span>
+          ${r.id === s.room ? '<span class="here">You are here</span>' : `<button class="m-btn" data-join="${esc(r.id)}" ${r.n >= 5 ? 'disabled' : ''}>${r.n >= 5 ? 'Full' : 'Join'}</button>`}</div>`).join('');
     return `
-      <div class="m-row head"><span>Server</span><span>Players</span><span>Age</span><span></span></div>
-      <div class="m-row srv"><span>Sky Island (Solo)</span><span>1 / 1</span><span>${fmtAge(s.age)}</span><span class="here">You are here</span></div>
-      <p class="m-note">Theme: ${s.theme}. Online rooms with other players are coming in a later update.</p>`;
+      <div class="m-row head"><span>You are on</span><span>Players</span><span>Info</span><span></span></div>
+      <div class="m-row srv"><span>${cur}</span><span>${s.players} / ${s.kind === 'solo' ? 1 : 5}</span><span>${esc(s.region || '--')} &middot; ${fmtAge(s.age)}</span><span class="here">Here</span></div>
+      <div class="m-end srv-actions">
+        <button class="m-btn" data-quick>Quick Play</button>
+        <button class="m-btn" data-private>New Private Server</button>
+        <button class="m-btn" data-solo ${s.kind === 'solo' ? 'disabled' : ''}>Play Solo</button>
+      </div>
+      <div class="m-row code-row"><span class="lbl">Join with a code:</span><input class="m-text" maxlength="10" data-codebox spellcheck="false"><button class="m-btn" data-code>Join</button></div>
+      <div class="m-row head"><span>Public servers</span><span>Players</span><span>Status</span><span><button class="m-btn small-btn" data-refresh>Refresh</button></span></div>
+      ${list}
+      <p class="m-note">Up to 5 players per server. Wins in private servers still count. Theme: ${esc(s.theme)}.</p>`;
   }
-
   private onClick(e: Event) {
     const t = (e.target as HTMLElement).closest<HTMLButtonElement>('button');
     if (!t || t.disabled) return;
     const p = this.h.profile();
     const d = t.dataset;
     if (p.settings.uiSounds) this.h.click();
-    if (d.tab) { this.tab = d.tab as Tab; this.render(); return; }
+    if (d.tab) { this.tab = d.tab as Tab; this.render(); if (this.tab === 'Servers') this.h.refreshServers(); return; }
+    if (d.join) { this.close(); this.h.joinRoom(d.join); return; }
+    if ('quick' in d) { this.close(); this.h.quickPlay(); return; }
+    if ('private' in d) { this.close(); this.h.createPrivate(); return; }
+    if ('solo' in d) { this.close(); this.h.playSolo(); return; }
+    if ('refresh' in d) { this.h.refreshServers(); return; }
+    if ('code' in d) {
+      const v = (this.el.querySelector('[data-codebox]') as HTMLInputElement | null)?.value.trim() ?? '';
+      if (v) { this.close(); this.h.joinCode(v); }
+      return;
+    }
     if (d.sub) { this.sub[this.tab] = d.sub; this.render(); return; }
     if ('close' in d) { this.close(); return; }
     if (d.toggle) {

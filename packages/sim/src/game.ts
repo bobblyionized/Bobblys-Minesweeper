@@ -1,6 +1,6 @@
 import { countAt, FiniteField, InfiniteField, reveal, type Field } from './field';
 import {
-  damage, FALL_DAMAGE, FLAG_REACH, footTile, makePlayer, NO_INPUT, placeAt, stepPlayer,
+  damage, FALL_DAMAGE, FLAG_REACH, footTile, makePlayer, NO_INPUT, placeAt, stepPlayer, touchedTiles,
   type Player, type PlayerInput,
 } from './player';
 import { mulberry32 } from './rng';
@@ -26,6 +26,11 @@ export interface GameConfig {
    * not revealed for free; landing on it reveals it, and the timer starts then.
    */
   dropIn?: number;
+  /**
+   * Client copy of a server-run board. Only this player is simulated; stepping on or flagging a
+   * tile asks the server (stepRequest / flagRequest events) instead of changing the board.
+   */
+  remote?: { localId: string; field: Field };
 }
 
 export type GameEvent =
@@ -36,7 +41,9 @@ export type GameEvent =
   | { type: 'death'; id: string; cause: string }
   | { type: 'fall'; id: string }
   | { type: 'bigNumber'; id: string; n: number }
-  | { type: 'phase'; phase: Phase };
+  | { type: 'phase'; phase: Phase }
+  | { type: 'stepRequest'; x: number; y: number }
+  | { type: 'flagRequest'; x: number; y: number };
 
 /** Board size by player count (our own design; see plan). */
 export function boardForPlayers(n: number, hard = false) {
@@ -78,7 +85,7 @@ export class Game {
   constructor(config: GameConfig) {
     this.config = config;
     this.rng = mulberry32((config.seed ^ 0x5bd1e995) >>> 0);
-    this.field = config.mode === 'infinite'
+    this.field = config.remote ? config.remote.field : config.mode === 'infinite'
       ? new InfiniteField({ seed: config.seed, density: config.density ?? INFINITE_DENSITY })
       : new FiniteField({
         seed: config.seed,
@@ -87,8 +94,8 @@ export class Game {
       });
     this.countdown = config.countdown ?? 3;
     this.challenges = makeChallenges(config.challenges ?? []);
-    this.timing = !config.dropIn;
-    if (!config.dropIn) {
+    this.timing = !config.dropIn && !config.remote;
+    if (!config.dropIn && !config.remote) {
       // The opening around the spawn is revealed for free so nobody starts on a guess.
       const r = reveal(this.field, this.field.spawn.x, this.field.spawn.y);
       if (r.cells.length) { this.stamp(r.cells); this.emit({ type: 'reveal', cells: r.cells, by: '' }); }
@@ -161,8 +168,9 @@ export class Game {
     if (this.timing) this.time += dt;
     for (const c of this.challenges) c.tick?.(this, dt);
 
+    const only = this.config.remote?.localId;
     for (const p of this.players.values()) {
-      if (!p.alive) continue;
+      if (!p.alive || (only && p.id !== only)) continue;
       let push: [number, number] | undefined;
       for (const c of this.challenges) {
         const v = c.push?.(this, p);
@@ -174,9 +182,13 @@ export class Game {
       const [tx, ty] = footTile(p);
       for (const c of this.challenges) c.onStand?.(this, p, tx, ty, dt);
       if (!p.alive) continue;
-      this.stepOn(p, tx, ty);
+      // Every tile the footprint touches counts, not just the one under the centre.
+      for (const [x, y] of touchedTiles(p)) {
+        this.stepOn(p, x, y);
+        if (!p.alive) break;
+      }
     }
-    this.checkEnd();
+    if (!this.config.remote) this.checkEnd();
   }
 
   /** What happens when a grounded player stands on tile (tx, ty). */
@@ -184,6 +196,7 @@ export class Game {
     const f = this.field;
     if (!f.inside(tx, ty) || f.revealed(tx, ty) || f.flag(tx, ty) !== undefined) return;
     if (!this.canReveal(tx, ty)) return;
+    if (this.config.remote) { this.emit({ type: 'stepRequest', x: tx, y: ty }); return; }
     this.timing = true;
     const r = reveal(f, tx, ty);
     this.stamp(r.cells);
@@ -200,6 +213,9 @@ export class Game {
     if (big) this.emit({ type: 'bigNumber', id: p.id, n: big });
     for (const c of this.challenges) c.onReveal?.(this, r.cells);
   }
+
+  /** Record reveal times for tiles the server opened (remote mode). */
+  markRevealed(cells: Array<[number, number, number]>) { this.timing = true; this.stamp(cells); }
 
   private stamp(cells: Array<[number, number, number]>) {
     for (const [x, y] of cells) this.revealedAt.set(x + ',' + y, this.time);
@@ -256,6 +272,7 @@ export class Game {
     if (!f.inside(x, y) || f.revealed(x, y)) return false;
     if (Math.hypot(x + 0.5 - p.x, y + 0.5 - p.y) > FLAG_REACH + 0.01) return false;
     for (const c of this.challenges) if (c.canFlag && !c.canFlag(this, x, y)) return false;
+    if (this.config.remote) { this.emit({ type: 'flagRequest', x, y }); return true; }
     const owner = f.flag(x, y) === undefined ? id : undefined;
     f.setFlag(x, y, owner);
     this.emit({ type: 'flag', x, y, owner, by: id });

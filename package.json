@@ -11,7 +11,8 @@
     "dev": "npm run dev -w @bobbly/client",
     "build": "npm run build -w @bobbly/client",
     "test": "vitest run",
-    "typecheck": "tsc -p packages/sim --noEmit && tsc -p apps/client --noEmit"
+    "typecheck": "tsc -p packages/sim --noEmit && tsc -p apps/client --noEmit && tsc -p apps/server --noEmit",
+    "deploy:server": "npm run deploy -w @bobbly/server"
   },
   "devDependencies": {
     "typescript": "^5.6.0",

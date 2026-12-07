@@ -24,6 +24,17 @@ npm run build      # apps/client/dist
 
 On Windows PowerShell, if `npm` is blocked by the script policy, use `npm.cmd` instead.
 
+## Multiplayer
+
+The game joins an online server automatically (up to 5 players each). Menu > Servers lists public servers and lets you Quick Play, make a private server with a code, join one by code, or play solo. If the rooms server can't be reached, it falls back to solo.
+
+Rooms run on a Cloudflare Worker with one Durable Object per room (`apps/server`). The server owns the board, so mines are never sent to players until they blow up. Solo play runs the same room rules (`packages/sim/src/room.ts`) inside the page.
+
+```
+npm run deploy:server   # wrangler deploy (needs a Cloudflare login)
+npm run dev -w @bobbly/server   # local rooms server on :8787; open the game with ?server=http://localhost:8787
+```
+
 ## Layout
 
 - `packages/sim`: the rules, with no DOM: the board, player physics and the round state machine.

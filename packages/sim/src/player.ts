@@ -64,6 +64,19 @@ export function footTile(p: Player): [number, number] {
   return [Math.floor(p.x), Math.floor(p.y)];
 }
 
+/** Half-width of the player's footprint for stepping on tiles. Barely touching a tile counts. */
+export const TOUCH_RADIUS = 0.3;
+
+/** Every tile the player's footprint overlaps, the one under the centre first. */
+export function touchedTiles(p: { x: number; y: number }, r = TOUCH_RADIUS): Array<[number, number]> {
+  const cx = Math.floor(p.x), cy = Math.floor(p.y);
+  const out: Array<[number, number]> = [[cx, cy]];
+  for (let ty = Math.floor(p.y - r); ty <= Math.floor(p.y + r); ty++)
+    for (let tx = Math.floor(p.x - r); tx <= Math.floor(p.x + r); tx++)
+      if (tx !== cx || ty !== cy) out.push([tx, ty]);
+  return out;
+}
+
 /**
  * Advance one player by dt. `ground(x, y)` says whether there is floor under that tile.
  * Returns 'fell' when a fall finished this tick.

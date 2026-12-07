@@ -204,4 +204,8 @@ input[type=range]::-moz-range-thumb { width: 40px; height: 40px; border: 0; bord
 .crosshair::before { left: 10px; top: 2px; width: 2px; height: 18px; }
 .crosshair::after { top: 10px; left: 2px; height: 2px; width: 18px; }
 .nametag { position: fixed; transform: translate(-50%, -100%); font-size: 15px; white-space: nowrap; pointer-events: none !important; text-shadow: -1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 1px 1px 0 #000; }
-.nametag small { margin-left: 6px; font-size: 13px; color: #d8f0ff; }
+.nametag small { margin-left: 6px; font-size: 13px; color: #d8f0ff; }.srv-actions { gap: 10px; justify-content: flex-start; flex-wrap: wrap; padding-bottom: 6px; }
+.code-row .lbl { flex: none; font-size: 20px; }
+.code-row .m-text { flex: 0 1 220px; font-size: 20px; }
+.small-btn { padding: 2px 12px; font-size: 13px; }
+.m-row.srv { align-items: center; }

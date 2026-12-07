@@ -22,9 +22,12 @@ export interface Field {
   safeRemaining(): number;
   /** Total tiles revealed (safe ones). */
   revealedCount(): number;
+  /** A field that only knows what the server told it supplies counts directly. */
+  countOf?(x: number, y: number): number;
 }
 
 export function countAt(f: Field, x: number, y: number): number {
+  if (f.countOf) return f.countOf(x, y);
   let n = 0;
   for (const [dx, dy] of NEIGHBORS) if (f.inside(x + dx, y + dy) && f.mine(x + dx, y + dy)) n++;
   return n;
@@ -103,6 +106,60 @@ export class FiniteField implements Field {
     this.flags.delete(i);
     if (!this.mines[i]) { this.safeLeft--; this.shownCount++; }
   }
+  flag(x: number, y: number) { return this.inside(x, y) ? this.flags.get(this.idx(x, y)) : undefined; }
+  setFlag(x: number, y: number, owner: string | undefined) {
+    if (!this.inside(x, y)) return;
+    const i = this.idx(x, y);
+    if (owner === undefined) this.flags.delete(i); else this.flags.set(i, owner);
+  }
+  safeRemaining() { return this.safeLeft; }
+  revealedCount() { return this.shownCount; }
+  flagCount() { return this.flags.size; }
+}
+
+/**
+ * A client's copy of a board whose mines live on the server. It only knows revealed tiles
+ * (with their numbers), flags, and mines that have been shown.
+ */
+export class MirrorField implements Field {
+  readonly infinite = false;
+  readonly seed = 0;
+  readonly spawn: { x: number; y: number };
+  private readonly shown: Uint8Array;
+  private readonly counts: Int8Array;
+  private readonly known = new Set<number>();
+  private readonly flags = new Map<number, string>();
+  private safeLeft: number;
+  private shownCount = 0;
+
+  constructor(readonly width: number, readonly height: number, readonly mineCount: number, spawn: { x: number; y: number }) {
+    this.spawn = spawn;
+    this.shown = new Uint8Array(width * height);
+    this.counts = new Int8Array(width * height);
+    this.safeLeft = width * height - mineCount;
+  }
+
+  inside(x: number, y: number) { return x >= 0 && y >= 0 && x < this.width && y < this.height; }
+  private idx(x: number, y: number) { return y * this.width + x; }
+  mine(x: number, y: number) { return this.inside(x, y) && this.known.has(this.idx(x, y)); }
+  revealed(x: number, y: number) { return this.inside(x, y) && this.shown[this.idx(x, y)] === 1; }
+  /** Plain setRevealed is not used: the server sends numbers with each tile. */
+  setRevealed() { /* see apply */ }
+  /** Apply a tile the server revealed; n < 0 means it was a mine. */
+  apply(x: number, y: number, n: number) {
+    if (!this.inside(x, y)) return;
+    const i = this.idx(x, y);
+    if (this.shown[i]) return;
+    this.shown[i] = 1;
+    this.flags.delete(i);
+    if (n < 0) { this.known.add(i); return; }
+    this.counts[i] = n;
+    this.safeLeft--;
+    this.shownCount++;
+  }
+  /** Mark a hidden mine as known (for showing it after a loss). */
+  showMine(x: number, y: number) { if (this.inside(x, y)) this.known.add(this.idx(x, y)); }
+  countOf(x: number, y: number) { return this.inside(x, y) ? this.counts[this.idx(x, y)] : 0; }
   flag(x: number, y: number) { return this.inside(x, y) ? this.flags.get(this.idx(x, y)) : undefined; }
   setFlag(x: number, y: number, owner: string | undefined) {
     if (!this.inside(x, y)) return;

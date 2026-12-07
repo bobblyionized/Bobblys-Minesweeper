@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   FiniteField, InfiniteField, reveal, countAt, Game, boardForPlayers, getChallenge,
   numberVisible, FADE_AFTER, isGhost, type BloomState, type WatcherState, type PlayerInput,
-  NO_INPUT, SPAWN_SAFE_RADIUS, CHUNK,
+  NO_INPUT, SPAWN_SAFE_RADIUS, CHUNK, touchedTiles,
 } from '../src';
 
 const still = () => NO_INPUT;
@@ -117,6 +117,14 @@ describe('game', () => {
     for (let i = 0; i < 60; i++) g.tick(1 / 60, () => ({ mx: 1, my: 0, jump: false }));
     expect(g.phase).toBe('playing');
     expect(p.x).toBeGreaterThan(x0);
+  });
+
+  it('barely touching a tile steps on it', () => {
+    expect(touchedTiles({ x: 5.5, y: 5.5 })).toEqual([[5, 5]]);
+    const edge = touchedTiles({ x: 5.75, y: 5.5 });
+    expect(edge[0]).toEqual([5, 5]);
+    expect(edge).toContainEqual([6, 5]);
+    expect(touchedTiles({ x: 5.8, y: 5.2 })).toEqual(expect.arrayContaining([[5, 5], [6, 5], [5, 4], [6, 4]]));
   });
 
   it('drop-in rounds start closed and open the safe patch on landing', () => {
