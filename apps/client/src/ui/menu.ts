@@ -1,0 +1,277 @@
+import { AVATAR_COLORS, DROP_CHANCE, FLAG_SKINS, type FlagSkin } from '../render/palette';
+import { BADGES, SKY_UNLOCKS, WIN_EFFECTS, skyUnlocked, type Profile, type Settings } from '../store';
+import { SKIES } from '../three/sky';
+import { flagPreview, skyPreview } from '../three/previews';
+import { icon } from './icons';
+
+export interface MenuHooks {
+  profile(): Profile;
+  save(): void;
+  applySettings(): void;
+  resetProgress(): void;
+  server(): { age: number; theme: string };
+  click(): void;
+}
+
+type Tab = 'Stats' | 'Settings' | 'Flags' | 'Customization' | 'Servers';
+const TABS: Tab[] = ['Stats', 'Settings', 'Flags', 'Customization', 'Servers'];
+const SUBS: Record<Tab, string[]> = {
+  Stats: ['Overview', 'Badges'],
+  Settings: ['General', 'Camera', 'Graphics', 'Interface', 'Audio'],
+  Flags: ['Common', 'Rare', 'Legendary', 'Special', 'Event'],
+  Customization: ['Avatar', 'Skies', 'Win Effects'],
+  Servers: [],
+};
+
+type SettingDef =
+  | { kind: 'toggle'; key: keyof Settings; label: string }
+  | { kind: 'slider'; key: keyof Settings; label: string; min: number; max: number; step: number; fmt: (v: number) => string };
+
+const SETTINGS: Record<string, SettingDef[]> = {
+  General: [
+    { kind: 'toggle', key: 'cameraLock', label: 'Cameralock' },
+    { kind: 'toggle', key: 'clicksIgnoreFlags', label: 'Clicks Ignore Flags' },
+    { kind: 'toggle', key: 'selectionBox', label: 'Cursor Selection Box' },
+    { kind: 'slider', key: 'selectionHue', label: 'Cursor Selection Color', min: 0, max: 360, step: 1, fmt: v => String(Math.round(v)) },
+    { kind: 'toggle', key: 'colorblind', label: 'Colour-blind Numbers' },
+    { kind: 'toggle', key: 'chainExplosions', label: 'Chain Explosions' },
+  ],
+  Camera: [
+    { kind: 'slider', key: 'sensitivity', label: 'Sensitivity', min: 0.3, max: 2.5, step: 0.1, fmt: v => v.toFixed(1) },
+    { kind: 'toggle', key: 'invertY', label: 'Invert Camera Y' },
+    { kind: 'slider', key: 'fov', label: 'Field of View', min: 50, max: 100, step: 1, fmt: v => String(v) },
+    { kind: 'toggle', key: 'shake', label: 'Screen Shake' },
+  ],
+  Graphics: [
+    { kind: 'slider', key: 'clockTime', label: 'Clock Time', min: 0, max: 24, step: 0.1, fmt: v => v.toFixed(1) },
+    { kind: 'toggle', key: 'shadows', label: 'Shadows' },
+    { kind: 'slider', key: 'pixelSize', label: 'Pixel Size', min: 1, max: 6, step: 1, fmt: v => v === 1 ? 'Sharp' : String(v) },
+    { kind: 'toggle', key: 'particles', label: 'Particles' },
+    { kind: 'toggle', key: 'showFps', label: 'Show FPS' },
+  ],
+  Interface: [
+    { kind: 'toggle', key: 'showChat', label: 'Show Chat' },
+    { kind: 'toggle', key: 'showPeople', label: 'Show People List' },
+    { kind: 'toggle', key: 'showHotbar', label: 'Show Flag Slot' },
+    { kind: 'toggle', key: 'showNames', label: 'Name Tags' },
+  ],
+  Audio: [
+    { kind: 'slider', key: 'volume', label: 'Master Volume', min: 0, max: 1, step: 0.01, fmt: v => Math.round(v * 100) + '%' },
+    { kind: 'toggle', key: 'uiSounds', label: 'UI Sounds' },
+  ],
+};
+
+const RARITY_TAB: Record<string, FlagSkin['rarity'][]> = {
+  Common: ['common'], Rare: ['rare'], Legendary: ['legendary'], Special: ['special', 'milestone'], Event: ['event'],
+};
+const OBTAINED: Record<string, string> = {
+  Common: `Obtained: ${DROP_CHANCE.common * 100}% at win`,
+  Rare: `Obtained: ${DROP_CHANCE.rare * 100}% at win`,
+  Legendary: `Obtained: ${DROP_CHANCE.legendary * 100}% at win`,
+  Special: 'Obtained: badges and milestones',
+  Event: 'Obtained: secrets',
+};
+
+export class Menu {
+  readonly el: HTMLElement;
+  private tab: Tab = 'Stats';
+  private sub: Record<string, string> = {};
+  isOpen = false;
+
+  constructor(root: HTMLElement, private h: MenuHooks) {
+    this.el = document.createElement('div');
+    this.el.className = 'menu';
+    this.el.style.display = 'none';
+    root.appendChild(this.el);
+    this.el.addEventListener('click', e => this.onClick(e));
+    this.el.addEventListener('input', e => this.onInput(e));
+    this.el.addEventListener('keydown', e => e.stopPropagation());
+  }
+
+  open(tab?: Tab, sub?: string) {
+    if (tab) this.tab = tab;
+    if (sub) this.sub[this.tab] = sub;
+    this.isOpen = true;
+    this.el.style.display = '';
+    this.render();
+  }
+
+  close() {
+    this.isOpen = false;
+    this.el.style.display = 'none';
+  }
+
+  toggle() { if (this.isOpen) this.close(); else this.open(); }
+
+  private curSub(): string { return this.sub[this.tab] ?? SUBS[this.tab][0] ?? ''; }
+
+  render() {
+    if (!this.isOpen) return;
+    const subs = SUBS[this.tab];
+    const cur = this.curSub();
+    const subColor = this.tab === 'Flags';
+    this.el.innerHTML = `
+      <div class="m-tabs">${TABS.map(t => `<button class="m-tab ${t === this.tab ? 'on' : ''}" data-tab="${t}">${t}</button>`).join('')}
+        <button class="m-close" data-close aria-label="Close">${icon.close(20)}</button></div>
+      ${subs.length ? `<div class="m-subs">${subs.map(s => `<button class="m-sub ${s === cur ? 'on' : ''} ${subColor ? 'r-' + s.toLowerCase() : ''}" data-sub="${s}">${s}</button>`).join('')}</div>` : ''}
+      <div class="m-body">${this.body(cur)}</div>
+      ${this.tab === 'Flags' ? this.flagFooter(cur) : ''}`;
+  }
+
+  private body(sub: string): string {
+    const p = this.h.profile();
+    switch (this.tab) {
+      case 'Stats': return sub === 'Badges' ? this.badgesBody(p) : this.statsBody(p);
+      case 'Settings': return this.settingsBody(p, sub);
+      case 'Flags': return this.flagsBody(p, sub);
+      case 'Customization': return sub === 'Skies' ? this.skiesBody(p) : sub === 'Win Effects' ? this.effectsBody(p) : this.avatarBody(p);
+      case 'Servers': return this.serversBody();
+    }
+  }
+
+  private statsBody(p: Profile) {
+    const mins = Math.floor(p.timePlayed / 60);
+    const best = p.bestTimes.standard;
+    return `<div class="m-stats">
+      <div>Rounds Played: ${p.rounds.toLocaleString()}</div>
+      <div>Time Played: ${mins.toLocaleString()} Minutes (${Math.floor(mins / 60)} Hours)</div>
+      <div>Tiles Revealed: ${p.tilesTotal.toLocaleString()}</div>
+      <div>Wins: ${p.wins.toLocaleString()}</div>
+      <div>Duplicates Obtained: <span class="c-common">${p.dupes.common}</span> / <span class="c-rare">${p.dupes.rare}</span> / <span class="c-legendary">${p.dupes.legendary}</span></div>
+      <div>Won as MVP: ${p.mvpWins.toLocaleString()}</div>
+      <div>Fastest Win: ${best ? best.toFixed(2) + 's' : '--'}</div>
+      <div>Deaths: ${p.deaths.toLocaleString()}</div>
+    </div>`;
+  }
+
+  private badgesBody(p: Profile) {
+    return `<div class="m-grid badge-grid">${BADGES.map(b => {
+      const have = p.badges.includes(b.id);
+      return `<div class="m-card badge ${have ? 'have' : ''}">${have ? icon.trophy(26) : icon.lock(26)}<div><div class="big">${b.name}</div><div class="small">${b.desc}</div></div></div>`;
+    }).join('')}</div>`;
+  }
+
+  private settingsBody(p: Profile, sub: string) {
+    const st = p.settings;
+    const rows = (SETTINGS[sub] ?? []).map(d => {
+      if (d.kind === 'toggle') {
+        const on = !!st[d.key];
+        return `<div class="m-row set"><span class="lbl">${d.label}:</span><span class="val">${on ? 'On' : 'Off'}</span>
+          <button class="m-check ${on ? 'on' : ''}" data-toggle="${d.key}" aria-label="${d.label}">${on ? icon.check(30) : ''}</button></div>`;
+      }
+      const v = st[d.key] as number;
+      return this.sliderRow(d.label, 's-' + d.key, d.min, d.max, d.step, v, d.fmt(v));
+    }).join('');
+    const reset = sub === 'General' ? `<div class="m-end"><button class="m-btn danger" data-reset>Reset all progress</button></div>` : '';
+    const help = sub === 'Camera' ? `<p class="m-note">Hold right mouse to turn the camera. Scroll to zoom. Cameralock keeps the camera still and facing north.</p>` : '';
+    return rows + help + reset;
+  }
+
+  private sliderRow(label: string, key: string, min: number, max: number, step: number, v: number, shown: string) {
+    return `<div class="m-row slide"><span class="lbl">${label}</span>
+      <input type="range" min="${min}" max="${max}" step="${step}" value="${v}" data-range="${key}"><span class="val" data-show="${key}">${shown}</span></div>`;
+  }
+
+  private flagsBody(p: Profile, sub: string) {
+    const list = FLAG_SKINS.filter(f => RARITY_TAB[sub].includes(f.rarity));
+    return `<div class="m-grid flag-grid">${list.map(f => {
+      const have = p.flags.includes(f.id);
+      return `<button class="m-card flag ${have ? '' : 'locked'} ${p.flagSkin === f.id ? 'on' : ''}" data-flag="${f.id}" title="${have ? f.name : f.unlock}">
+        <img src="${flagPreview(f, !have)}" alt=""><div class="name">${have ? f.name : '???'}</div></button>`;
+    }).join('')}</div>`;
+  }
+
+  private flagFooter(sub: string) {
+    const p = this.h.profile();
+    const list = FLAG_SKINS.filter(f => RARITY_TAB[sub].includes(f.rarity));
+    const have = list.filter(f => p.flags.includes(f.id)).length;
+    return `<div class="m-foot r-${sub.toLowerCase()}"><span>${OBTAINED[sub]}</span><span>${have} / ${list.length}</span></div>`;
+  }
+
+  private avatarBody(p: Profile) {
+    return `
+      <div class="m-row set"><span class="lbl">Name:</span><input class="m-text" maxlength="16" value="${esc(p.name)}" data-name></div>
+      <div class="m-row"><span class="lbl">Cube Colour</span></div>
+      <div class="swatches">${AVATAR_COLORS.map(c => `<button class="swatch ${c === p.color ? 'on' : ''}" style="--c:${c}" data-color="${c}" aria-label="colour"></button>`).join('')}</div>`;
+  }
+
+  private skiesBody(p: Profile) {
+    const groups = ['Default', 'Tiles', 'Playtime', 'MVPs'] as const;
+    return `<div class="sky-rows">${groups.map(g => `
+      <div class="sky-row"><div class="sky-group">${g}</div><div class="sky-items">${SKIES.filter(s => SKY_UNLOCKS[s.id]?.group === g).map(s => {
+        const ok = skyUnlocked(p, s.id);
+        const u = SKY_UNLOCKS[s.id];
+        return `<button class="sky-card ${ok ? '' : 'locked'} ${p.sky === s.id ? 'on' : ''}" data-sky="${s.id}" ${ok ? '' : 'disabled'} title="${s.name}">
+          <img src="${skyPreview(s.id)}" alt=""><span class="${ok ? '' : 'need'}">${ok ? s.name : u.label}</span></button>`;
+      }).join('')}</div></div>`).join('')}</div>`;
+  }
+
+  private effectsBody(p: Profile) {
+    return `<div class="m-grid fx-grid">${WIN_EFFECTS.map(e => {
+      const ok = p.wins >= e.wins;
+      return `<button class="m-card fx ${ok ? '' : 'locked'} ${p.winEffect === e.id ? 'on' : ''}" data-effect="${e.id}" ${ok ? '' : 'disabled'}>
+        <div class="big">${e.name}</div><div class="small">${ok ? (p.winEffect === e.id ? 'Equipped' : 'Click to equip') : `Win ${e.wins} rounds`}</div></button>`;
+    }).join('')}</div>`;
+  }
+
+  private serversBody() {
+    const s = this.h.server();
+    return `
+      <div class="m-row head"><span>Server</span><span>Players</span><span>Age</span><span></span></div>
+      <div class="m-row srv"><span>Sky Island (Solo)</span><span>1 / 1</span><span>${fmtAge(s.age)}</span><span class="here">You are here</span></div>
+      <p class="m-note">Theme: ${s.theme}. Online rooms with other players are coming in a later update.</p>`;
+  }
+
+  private onClick(e: Event) {
+    const t = (e.target as HTMLElement).closest<HTMLButtonElement>('button');
+    if (!t || t.disabled) return;
+    const p = this.h.profile();
+    const d = t.dataset;
+    if (p.settings.uiSounds) this.h.click();
+    if (d.tab) { this.tab = d.tab as Tab; this.render(); return; }
+    if (d.sub) { this.sub[this.tab] = d.sub; this.render(); return; }
+    if ('close' in d) { this.close(); return; }
+    if (d.toggle) {
+      const k = d.toggle as keyof Settings;
+      (p.settings as unknown as Record<string, unknown>)[k] = !p.settings[k];
+      this.h.applySettings(); this.h.save(); this.render(); return;
+    }
+    if ('reset' in d) {
+      if (confirm('Reset all wins, stats, badges and flags?')) { this.h.resetProgress(); this.render(); }
+      return;
+    }
+    if (d.flag) { if (p.flags.includes(d.flag)) { p.flagSkin = d.flag; this.h.save(); this.render(); } return; }
+    if (d.color) { p.color = d.color; this.h.save(); this.h.applySettings(); this.render(); return; }
+    if (d.sky) { p.sky = d.sky; this.h.save(); this.h.applySettings(); this.render(); return; }
+    if (d.effect) { p.winEffect = d.effect; this.h.save(); this.render(); return; }
+  }
+
+  private onInput(e: Event) {
+    const t = e.target as HTMLInputElement;
+    const p = this.h.profile();
+    if ('name' in t.dataset) {
+      p.name = t.value.trim().slice(0, 16) || 'Player';
+      this.h.save(); this.h.applySettings();
+      return;
+    }
+    const key = t.dataset.range;
+    if (!key) return;
+    const v = Number(t.value);
+    const show = this.el.querySelector<HTMLElement>(`[data-show="${key}"]`);
+    const sk = key.slice(2) as keyof Settings;
+    (p.settings as unknown as Record<string, unknown>)[sk] = v;
+    const def = Object.values(SETTINGS).flat().find(x => x.key === sk);
+    if (show && def && def.kind === 'slider') show.textContent = def.fmt(v);
+    this.h.applySettings();
+    this.h.save();
+  }
+}
+
+function fmtAge(s: number) {
+  const m = Math.floor(s / 60);
+  return m < 1 ? `${Math.floor(s)}s` : m < 60 ? `${m}m` : `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
+function esc(s: string) {
+  return s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
+}
