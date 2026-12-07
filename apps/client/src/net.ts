@@ -1,4 +1,4 @@
-import { RoomCore, type ClientMsg, type ServerMsg } from '@bobbly/sim';
+import { MAX_PLAYERS, RoomCore, type ClientMsg, type ServerMsg } from '@bobbly/sim';
 
 /** The rooms server. `?server=http://localhost:8787` points a dev build at a local wrangler. */
 export const SERVER = new URLSearchParams(location.search).get('server') ?? 'https://bobblys-minesweeper.mathbattles.workers.dev';
@@ -78,4 +78,22 @@ export function randomCode(n: number) {
   return Array.from(a, v => ALPHABET[v % ALPHABET.length]).join('');
 }
 export const newPublicRoom = () => 'r-' + randomCode(6);
+
+/** The fullest public room that still has space (the list comes sorted fullest first). */
+export function pickRoom(list: RoomListing[], exclude: string[] = []): string | null {
+  const open = list.filter(r => r.id.startsWith('r-') && r.n < MAX_PLAYERS && !exclude.includes(r.id)).sort((a, b) => b.n - a.n);
+  return open[0]?.id ?? null;
+}
+
+/** A random id kept in this browser, so a votekick ban sticks across reconnects. */
+export function deviceId(): string {
+  const KEY = 'bobbly-minesweeper-device';
+  let id = '';
+  try { id = localStorage.getItem(KEY) ?? ''; } catch { /* blocked */ }
+  if (!/^[a-z0-9-]{8,40}$/.test(id)) {
+    id = 'd-' + randomCode(16);
+    try { localStorage.setItem(KEY, id); } catch { /* blocked */ }
+  }
+  return id;
+}
 export const privateRoom = (code: string) => 'p-' + code.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 10);

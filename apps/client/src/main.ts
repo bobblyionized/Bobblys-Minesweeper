@@ -1,24 +1,25 @@
 import './styles.css';
 import * as THREE from 'three';
 import {
-  chainStep, DROP_HEIGHT, FLAG_REACH, Game, MirrorField, randomSeed, START_HOLD,
-  type FiniteField, type GameEvent, type PlayerInfo, type PosMsg, type RoundSnap, type ServerMsg,
+  chainStep, DROP_HEIGHT, FLAG_REACH, Game, MAX_PLAYERS, MirrorField, randomSeed, REPLAY_TIME, START_HOLD,
+  touchedTiles, type FiniteField, type GameEvent, type PlayerInfo, type PosMsg, type RoundSnap, type ServerMsg,
 } from '@bobbly/sim';
 import { Particles } from './render/particles';
 import { AVATAR_COLORS, DROP_CHANCE, FLAG_SKINS, MUTATION_CHANCE, mutated, skinById, type FlagSkin } from './render/palette';
 import { Input, isTyping } from './input';
-import { sfx, setVolume } from './audio';
-import { BADGES, SKY_UNLOCKS, WIN_EFFECTS, loadProfile, resetProfile, saveProfile, skyUnlocked, type Profile } from './store';
+import { setMusic, setMusicVolume, sfx, setVolume } from './audio';
+import { BADGES, SKY_UNLOCKS, WIN_EFFECTS, loadProfile, normalizeProfile, resetProfile, saveProfile, skyUnlocked, type Profile } from './store';
+import { loadSession, signIn, signOut, uploadProfile, type Session } from './account';
 import { icon } from './ui/icons';
 import { Menu } from './ui/menu';
 import { Chat } from './chat';
 import { World } from './three/world';
 import { TOP_CLOSED, TOP_OPEN } from './three/board';
-import { LobbyBody } from './three/lobby';
+import { LobbyBody, LOBBY_SPAWN, PRACTICE } from './three/lobby';
 import { skyById } from './three/sky';
 import { flagPreview } from './three/previews';
 import { AVATAR_HEIGHT, type AvatarPose } from './three/avatar';
-import { listRooms, LocalLink, NetLink, newPublicRoom, privateRoom, randomCode, type Link, type RoomListing } from './net';
+import { deviceId, listRooms, LocalLink, NetLink, newPublicRoom, pickRoom, privateRoom, randomCode, type Link, type RoomListing } from './net';
 
 type Mode = 'lobby' | 'round';
 
@@ -40,11 +41,22 @@ interface Board {
   tiles: Map<string, number>;
   diedAt: number;
   milestone: number;
+  /** Players whose avatar has already shattered. */
+  broken: Set<string>;
 }
 
 interface Peer { info: PlayerInfo; snaps: Array<PosMsg & { at: number }>; tag: HTMLElement; pos: THREE.Vector3 | null }
 
-const VERSION = 302;
+const VERSION = '0.9';
+const UPDATE_LOG = [
+  'Everyone joins public servers now, up to 6 players.',
+  'One mine takes the whole team down, with a replay.',
+  'Shift lock is back. Arrow keys turn the camera.',
+  'New top-down camera mode in Settings.',
+  'A bigger island, a garden and a practice board.',
+  'Pixel-art textures and blocky models.',
+  'Votekick, music and cloud save.',
+];
 const DEMO_BOARD = { width: 26, height: 26, mines: 100 };
 const SPAWN_OFFSETS: Array<[number, number]> = [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]];
 const INTERP_DELAY = 110;
@@ -106,6 +118,14 @@ const body = new LobbyBody();
 let session = { games: 0, wins: 0, tiles: 0, flagsWon: 0, fastest: 0, joined: 0 };
 const bubbles: Array<{ el: HTMLElement; until: number; id: string }> = [];
 let unread = 0;
+let account: Session | null = loadSession();
+const cloud = { busy: false, message: '', lastSaved: 0, lastJson: '' };
+let cloudTimer = 0;
+/** The camera looks at the mine that ended the round for a moment before the chain. */
+let replay: { x: number; y: number; by: string; until: number } | null = null;
+let vote: { target: string; by: string; yes: number; no: number; need: number; endsAt: number; voted: boolean } | null = null;
+const kickedFrom: string[] = [];
+const DID = deviceId();
 
 const $ = <T extends HTMLElement = HTMLElement>(k: string) => hud.querySelector<T>(`[data-h=${k}]`)!;
 
@@ -141,7 +161,11 @@ async function boot() {
       chat.info(`Private server created. Share the code ${code} so friends can join from Menu > Servers.`);
     },
     joinCode: code => joinRoom(privateRoom(code)),
-    playSolo: () => connect(new LocalLink()),
+    newPublic: () => joinRoom(newPublicRoom()),
+    account: () => ({ user: account?.username ?? null, busy: cloud.busy, message: cloud.message, lastSaved: cloud.lastSaved }),
+    signIn: (kind, u, p) => void doSignIn(kind, u, p),
+    signOut: () => { const s = account; account = null; cloud.message = 'Logged out. Your progress stays on this device.'; if (s) void signOut(s); menu.render(); },
+    saveNow: () => void cloudSave(true, true),
     click: () => sfx.click(),
   });
   applySettings();
@@ -153,6 +177,8 @@ async function boot() {
   addEventListener('resize', () => world.resize());
   addEventListener('keydown', onKey);
   addEventListener('pointerdown', () => sfx.unlock(), { once: true });
+  world.lobby.floorHook = practiceFloor;
+  newPractice();
   startDemo();
   enterLobby(true);
   last = performance.now();
@@ -185,13 +211,14 @@ function skinFor(owner: string): FlagSkin {
 function applySettings() {
   const s = profile.settings;
   setVolume(s.volume);
+  setMusicVolume(s.musicVolume);
   if (!skyUnlocked(profile, profile.sky)) profile.sky = 'default';
   world.skyId = profile.sky;
   world.clock = s.clockTime;
   world.setOptions({
     shadows: s.shadows, pixelSize: s.pixelSize, fov: s.fov, colorblind: s.colorblind,
     selection: s.selectionBox, selectionHue: s.selectionHue, shake: s.shake, cameraLock: s.cameraLock,
-    sensitivity: s.sensitivity, invertY: s.invertY, particles: s.particles,
+    sensitivity: s.sensitivity, invertY: s.invertY, particles: s.particles, topDown: s.topDown,
   });
   chat?.setVisible(s.showChat);
   $('people').style.display = s.showPeople ? '' : 'none';
@@ -203,11 +230,58 @@ function applySettings() {
 
 function sendHello(force = false) {
   if (!link || !myId) return;
-  const h = { t: 'hello' as const, name: profile.name, color: profile.color, flag: profile.flagSkin, wins: profile.wins };
+  const h = { t: 'hello' as const, name: profile.name, color: profile.color, flag: profile.flagSkin, wins: profile.wins, did: DID };
   const key = JSON.stringify(h);
   if (key === lastHello && !force) return;
   lastHello = key;
   link.send(h);
+}
+
+// ---------------------------------------------------------------------------
+// Cloud save
+
+async function doSignIn(kind: 'register' | 'login', username: string, password: string) {
+  if (cloud.busy) return;
+  cloud.busy = true;
+  cloud.message = kind === 'register' ? 'Creating your account...' : 'Logging in...';
+  menu.render();
+  try {
+    const res = await signIn(kind, username, password);
+    account = res.session;
+    if (res.profile && confirm('This account already has a cloud save.\n\nOK: load the cloud save here.\nCancel: keep this device\'s progress and upload it instead.')) {
+      profile = normalizeProfile(res.profile);
+      mutation = null;
+      saveProfile(profile);
+      applySettings();
+      cloud.lastJson = JSON.stringify(profile);
+      cloud.lastSaved = Date.now();
+      cloud.message = 'Loaded your cloud save.';
+    } else {
+      if (kind === 'register' && profile.name === 'Player') { profile.name = username.trim().slice(0, 16); saveProfile(profile); applySettings(); }
+      await cloudSave(true);
+      cloud.message = kind === 'register' ? 'Account created. Your progress is saved to the cloud.' : "Logged in. This device's progress is now your cloud save.";
+    }
+  } catch (e) {
+    cloud.message = e instanceof Error ? e.message : 'Something went wrong.';
+  }
+  cloud.busy = false;
+  menu.render();
+}
+
+async function cloudSave(force: boolean, report = false) {
+  if (!account) return;
+  const text = JSON.stringify(profile);
+  if (!force && text === cloud.lastJson) return;
+  try {
+    await uploadProfile(account, profile);
+    cloud.lastJson = text;
+    cloud.lastSaved = Date.now();
+    if (report) cloud.message = 'Saved to the cloud.';
+  } catch (e) {
+    if (!loadSession()) { account = null; cloud.message = 'Your session ran out. Log in again to keep saving to the cloud.'; }
+    else if (report) cloud.message = e instanceof Error ? e.message : 'Save failed.';
+  }
+  if (report) menu.render();
 }
 
 // ---------------------------------------------------------------------------
@@ -247,8 +321,8 @@ async function quickPlay(first = false) {
     const rooms = await listRooms();
     serverList = rooms;
     serverError = false;
-    const pick = rooms.find(r => r.n < 5 && r.id !== link?.room);
-    joinRoom(pick ? pick.id : newPublicRoom());
+    const pick = pickRoom(rooms, [...kickedFrom, ...(first ? [] : [link?.room ?? ''])]);
+    joinRoom(pick ?? newPublicRoom());
   } catch {
     serverError = true;
     if (first || link?.kind !== 'solo') {
@@ -339,6 +413,22 @@ function onServer(m: ServerMsg) {
       bubble(m.id, m.text);
       break;
     }
+    case 'vote':
+      if (!vote || vote.target !== m.target) server(`${nameOf(m.by)} started a vote to kick ${nameOf(m.target)}.`);
+      vote = { target: m.target, by: m.by, yes: m.yes, no: m.no, need: m.need, endsAt: Date.now() + m.left * 1000, voted: vote?.target === m.target ? vote.voted || m.by === myId : m.by === myId };
+      break;
+    case 'voteend':
+      server(m.passed ? `${nameOf(m.target)} was kicked by vote.` : `The vote to kick ${nameOf(m.target)} failed.`);
+      vote = null;
+      break;
+    case 'kicked': {
+      const room = link?.room ?? '';
+      if (room) kickedFrom.push(room);
+      if (link) link.onClose = () => {};
+      chat.info('You were kicked from that server by a vote. Finding another one...');
+      void quickPlay();
+      break;
+    }
     case 'full':
       chat.info('That server is full. Finding another one...');
       joinRoom(newPublicRoom());
@@ -359,8 +449,9 @@ function setBoard(snap: RoundSnap) {
   demo = null;
   board = {
     game, field, players: snap.players, mine: playing, over: snap.over, won: false, endAt: 0, chain: null,
-    landed: false, dead: new Set(snap.dead), tiles: new Map(), diedAt: 0, milestone: 0,
+    landed: false, dead: new Set(snap.dead), tiles: new Map(), diedAt: 0, milestone: 0, broken: new Set(snap.dead),
   };
+  replay = null;
   world.setGame(game);
   for (const [x, y] of snap.exploded) world.exploded.add(x + ',' + y);
   if (!playing) {
@@ -408,28 +499,51 @@ function onReveal(cells: Array<[number, number, number]>, by: string) {
   for (const m of [0.5, 0.9]) if (pct >= m && b.milestone < m && pct < 1) { b.milestone = m; server(`The board is ${Math.round(m * 100)}% cleared!`); }
 }
 
+/** A mine went off: the whole team goes down. The camera shows the mine, then everyone shatters. */
 function onBoom(x: number, y: number, by: string) {
   const b = board;
   if (!b) return;
   world.exploded.add(x + ',' + y);
-  b.dead.add(by);
+  for (const id of b.players) b.dead.add(id);
+  const me = b.game.players.get(myId);
+  if (me) { me.alive = false; me.hp = 0; }
+  b.diedAt = performance.now();
   fx.explosion(x, y);
   sfx.explode();
-  const from = new THREE.Vector3(x + 0.5, 0, y + 0.5);
-  if (by === myId) {
-    const me = b.game.players.get(myId);
-    if (me) { me.alive = false; me.hp = 0; }
-    b.diedAt = performance.now();
-    world.breakAvatar(myId, from);
-    world.shake(18);
-    server(pickLine(['uh oh, incoming!!!', 'KABOOM!', `${profile.name} found a mine the hard way.`, 'that tile was NOT safe...']));
-  } else {
-    world.breakAvatar(by, from);
-    world.shake(6);
-    server(pickLine([`uh oh, ${nameOf(by)} hit a mine!`, `KABOOM! Bye ${nameOf(by)}.`, `${nameOf(by)} found a mine the hard way.`]));
-  }
+  world.shake(16);
+  breakPlayer(by, new THREE.Vector3(x + 0.5, 0, y + 0.5));
+  replay = { x, y, by, until: performance.now() + REPLAY_TIME * 1000 };
+  showBanner(`${nameOf(by)} stepped on a mine!`);
+  server(by === myId
+    ? pickLine(['uh oh, incoming!!!', 'KABOOM!', `${profile.name} found a mine the hard way.`, 'that tile was NOT safe...'])
+    : pickLine([`uh oh, ${nameOf(by)} hit a mine!`, `KABOOM! ${nameOf(by)} took everyone with them.`, `${nameOf(by)} found a mine the hard way.`]));
 }
 
+function breakPlayer(id: string, from: THREE.Vector3 | null) {
+  const b = board;
+  if (!b || b.broken.has(id)) return;
+  b.broken.add(id);
+  world.breakAvatar(id, from);
+}
+
+/** After the replay, everyone left on the board shatters too. */
+function tickReplay() {
+  if (!replay || performance.now() < replay.until) return;
+  const from = new THREE.Vector3(replay.x + 0.5, 0, replay.y + 0.5);
+  if (board) for (const id of board.players) breakPlayer(id, from);
+  replay = null;
+  hideBanner();
+}
+
+let bannerTimer = 0;
+function showBanner(text: string, ms = REPLAY_TIME * 1000 + 600) {
+  const el = $('banner');
+  el.textContent = text;
+  el.className = 'banner small show';
+  clearTimeout(bannerTimer);
+  bannerTimer = window.setTimeout(hideBanner, ms);
+}
+function hideBanner() { $('banner').className = 'banner small'; }
 // ---------------------------------------------------------------------------
 // HUD
 
@@ -443,6 +557,7 @@ function buildHud() {
       <button data-h="spectate">Spectate</button>
       <button data-h="menubtn">Menu</button>
       <button data-h="lobbybtn">Lobby</button>
+      <button data-h="kickbtn">Votekick</button>
     </div>
     <div class="info-box"><div>Mines: <span data-h="mines">0</span></div><div>Flags: <span data-h="flags">0</span></div><div>Timer: <span data-h="timer">0.00</span></div></div>
     <button class="people-toggle" data-h="ptoggle" aria-label="People">${icon.people(22)}</button>
@@ -450,7 +565,11 @@ function buildHud() {
     <div class="people" data-h="people"></div>
     <button class="slot on" data-h="slot" title="Flag (press 1)"><img alt=""><b>1</b></button>
     <div class="nametag" data-h="tag"></div>
+    <div class="crosshair" data-h="cross"></div>
     <div class="status" data-h="status"></div>
+    <div class="banner small" data-h="banner"></div>
+    <div class="vote-box" data-h="vote"></div>
+    <div class="kick-list" data-h="kicklist"></div>
     <div class="pad-ring" data-h="pad"><span></span><div class="bar"><i></i></div></div>
     <div class="fps" data-h="fps"></div>
     <div class="fade" data-h="fade"></div>
@@ -460,12 +579,52 @@ function buildHud() {
   tap('menubtn', () => menu.toggle());
   tap('chatbtn', () => chat.open());
   tap('spectate', toggleSpectate);
-  tap('lobbybtn', () => { if (mode === 'round') leaveRound(); else { body.place(11, 5.4); emote = null; } });
+  tap('lobbybtn', () => { if (mode === 'round') leaveRound(); else { body.place(LOBBY_SPAWN.x, LOBBY_SPAWN.z, world.lobby); emote = null; } });
+  tap('kickbtn', toggleKickList);
+  $('kicklist').addEventListener('click', e => {
+    const t = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-kick]');
+    if (!t) return;
+    link?.send({ t: 'votekick', target: t.dataset.kick! });
+    $('kicklist').classList.remove('show');
+  });
+  $('vote').addEventListener('click', e => {
+    const t = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-ballot]');
+    if (t) castBallot(t.dataset.ballot === 'yes');
+  });
   tap('ptoggle', () => { profile.settings.showPeople = !profile.settings.showPeople; saveProfile(profile); applySettings(); });
   tap('eye', () => hud.classList.toggle('clean'));
   tap('slot', toggleFlagTool);
   const jb = hud.querySelector('[data-h=jump]');
   if (jb) jb.addEventListener('touchstart', e => { input.pressJump(); e.preventDefault(); e.stopPropagation(); }, { passive: false });
+}
+
+function toggleKickList() {
+  const el = $('kicklist');
+  if (el.classList.contains('show')) { el.classList.remove('show'); return; }
+  const others = [...peers.values()];
+  el.innerHTML = peers.size + 1 < 3
+    ? '<p>Votekick needs at least 3 players in the server.</p>'
+    : '<p>Start a vote to kick:</p>' + others.map(p => `<button data-kick="${esc(p.info.id)}">${esc(p.info.name)}</button>`).join('');
+  el.classList.add('show');
+}
+
+function castBallot(yes: boolean) {
+  if (!vote || vote.voted || vote.target === myId) return;
+  vote.voted = true;
+  link?.send({ t: 'ballot', yes });
+}
+
+function renderVote() {
+  const el = $('vote');
+  if (!vote) { el.className = 'vote-box'; return; }
+  const left = Math.max(0, Math.ceil((vote.endsAt - Date.now()) / 1000));
+  const mine = vote.target === myId;
+  const html = `<b>Votekick ${esc(nameOf(vote.target))}?</b><span>${vote.yes} / ${vote.need} yes &middot; ${left}s</span>`
+    + (mine ? '<em>A vote to kick you is running.</em>'
+      : vote.voted ? '<em>You voted.</em>'
+      : '<div><button data-ballot="yes">Yes (Y)</button><button data-ballot="no">No (N)</button></div>');
+  if (el.innerHTML !== html) el.innerHTML = html;
+  el.className = 'vote-box show';
 }
 
 function toggleFlagTool() {
@@ -508,6 +667,7 @@ function updateHud(dt: number) {
     $('people').querySelector('[data-close-people]')?.addEventListener('click', () => { profile.settings.showPeople = false; saveProfile(profile); applySettings(); });
   }
   $('spectate').classList.toggle('on', world.spectate);
+  $('cross').style.display = input.shiftLocked && !world.spectate ? '' : 'none';
 
   const status = $('status');
   if (mode === 'lobby') {
@@ -642,7 +802,10 @@ function onKey(e: KeyboardEvent) {
   if (e.code === 'Slash') { e.preventDefault(); chat.open(); input.clearKeys(); return; }
   if (e.code === 'Escape' || e.code === 'KeyM') { menu.toggle(); input.clearKeys(); return; }
   if (menu.isOpen) return;
+  if ((e.code === 'ShiftLeft' || e.code === 'ShiftRight') && profile.settings.shiftLockKey && !e.repeat) input.toggleShiftLock();
   if (e.code === 'Digit1') toggleFlagTool();
+  if (e.code === 'KeyY') castBallot(true);
+  if (e.code === 'KeyN') castBallot(false);
 }
 
 // ---------------------------------------------------------------------------
@@ -652,7 +815,7 @@ function enterLobby(silent = false) {
   if (mode === 'round' && link) link.send({ t: 'pad', on: false });
   mode = 'lobby';
   world.spectate = false;
-  body.place(11 + (Math.random() - 0.5) * 0.8, 5.4 + (Math.random() - 0.5) * 2);
+  body.place(LOBBY_SPAWN.x + (Math.random() - 0.5) * 2, LOBBY_SPAWN.z + (Math.random() - 0.5) * 2, world.lobby);
   body.facing = -Math.PI / 2;
   emote = null;
   padOn = false;
@@ -713,7 +876,7 @@ function lobbyFrame(dt: number) {
   if (Math.hypot(mx, my) > 0.1 || inp.jump) emote = null;
   body.step(world.lobby, mx, my, inp.jump, dt);
 
-  const pad = body.y < 0.05 && !body.seat && !menu.isOpen ? world.lobby.padAt(body.x, body.z) : null;
+  const pad = body.lift(world.lobby) < 0.05 && !body.seat && !menu.isOpen ? world.lobby.padAt(body.x, body.z) : null;
   const on = !!pad && (!board || board.over);
   if (on !== padOn) { padOn = on; padT = 0; link?.send({ t: 'pad', on }); }
   if (padOn) padT += dt;
@@ -725,13 +888,22 @@ function lobbyFrame(dt: number) {
     (padEl.querySelector('i') as HTMLElement).style.width = Math.min(100, (padOn ? padT : START_HOLD - (starting ?? START_HOLD)) / START_HOLD * 100) + '%';
   } else padEl.className = 'pad-ring';
 
+  tickPractice();
   if (!board && demo) tickDemo(dt);
   if (board) board.game.tick(dt, () => ({ mx: 0, my: 0, jump: false }));
 
   const pos = avatarWorld();
-  world.setAvatar(myId || 'me', profile.color, pos, body.facing, pose(body.speed, body.y > 0.02, false, !!body.seat, emote, false, false), dt);
-  followCamera(pos.clone().add(new THREE.Vector3(0, 0.6, 0)), dt);
+  world.setAvatar(myId || 'me', profile.color, pos, body.facing, pose(body.speed, body.lift(world.lobby) > 0.02, false, !!body.seat, emote, false, false), dt);
+  world.shoulder = input.shiftLocked;
+  followCamera(pos.clone().add(new THREE.Vector3(0, input.shiftLocked ? 1.3 : 0.6, 0)), dt);
   world.placeCamera(dt);
+
+  let ph: [number, number] | null = null;
+  if (practice && !practiceResetAt && flagOut && !menu.isOpen && (input.mouseIn || input.shiftLocked) && !input.isTouch) {
+    ph = world.pickPractice(input.mouseX, input.mouseY, !profile.settings.clicksIgnoreFlags);
+    if (ph && practice.field.revealed(ph[0], ph[1])) ph = null;
+  }
+  world.practiceHover = ph;
 
   sendPos(dt, { x: body.x, y: body.z, z: body.y, f: body.facing, w: 'lobby', s: body.seat ? 1 : 0, e: emote });
 
@@ -744,6 +916,69 @@ function sendPos(dt: number, p: PosMsg, force = false) {
   if (!force && posTimer > 0) return;
   posTimer = 1 / 15;
   link?.send({ t: 'pos', ...p });
+}
+
+// ---------------------------------------------------------------------------
+// Practice board: an 8x8 board on the lobby islet, local to this player, no stats.
+
+let practice: Game | null = null;
+let practiceResetAt = 0;
+
+function newPractice() {
+  const g = new Game({ mode: 'classic', seed: randomSeed(), width: PRACTICE.size, height: PRACTICE.size, mines: 10, countdown: 0 });
+  g.addPlayer('practice', profile.name, profile.color, profile.flagSkin);
+  g.phase = 'playing';
+  g.drainEvents();
+  practice = g;
+  world.practiceGame = g;
+  world.practiceExploded.clear();
+}
+
+function tickPractice() {
+  const g = practice;
+  if (!g) return;
+  const now = performance.now();
+  if (practiceResetAt) { if (now >= practiceResetAt) { practiceResetAt = 0; newPractice(); } return; }
+  const p = g.players.get('practice')!;
+  p.x = body.x - PRACTICE.x;
+  p.y = body.z - PRACTICE.z;
+  p.flagSkin = profile.flagSkin;
+  if (g.field.inside(Math.floor(p.x), Math.floor(p.y)) && body.lift(world.lobby) < 0.05 && !body.seat) {
+    for (const [tx, ty] of touchedTiles(p)) { g.stepOn(p, tx, ty); if (!p.alive) break; }
+  }
+  for (const c of input.takeClicks()) {
+    if (!flagOut) continue;
+    const t = world.pickPractice(c.x, c.y, !profile.settings.clicksIgnoreFlags);
+    if (t) g.toggleFlag('practice', t[0], t[1]);
+  }
+  const o = world.lobby.group.position;
+  for (const e of g.drainEvents()) {
+    if (e.type === 'reveal' && e.cells.some(c => c[2] >= 0)) sfx.reveal(e.cells.length);
+    if (e.type === 'flag') { if (e.owner) sfx.flag(); else sfx.unflag(); }
+    if (e.type === 'explode') {
+      world.practiceExploded.add(e.x + ',' + e.y);
+      fx.explosion(o.x + PRACTICE.x + e.x, o.z + PRACTICE.z + e.y, 10, o.y);
+      sfx.explode();
+      world.shake(6);
+      chat.info('Boom! The practice board resets.');
+      body.place(PRACTICE.x - 1.5, PRACTICE.z + PRACTICE.size / 2, world.lobby);
+      practiceResetAt = now + 1500;
+    }
+  }
+  if (!practiceResetAt && g.field.safeRemaining() === 0) {
+    fx.confetti(o.x + PRACTICE.x + 4, o.z + PRACTICE.z + 4, 6, o.y);
+    sfx.win();
+    chat.info('Practice board cleared! A new one is coming up.');
+    practiceResetAt = now + 2500;
+  }
+}
+
+function practiceFloor(x: number, z: number): number | null {
+  const g = practice;
+  if (!g) return null;
+  const tx = Math.floor(x - PRACTICE.x), ty = Math.floor(z - PRACTICE.z);
+  if (!g.field.inside(tx, ty)) return null;
+  return g.field.revealed(tx, ty) || world.practiceExploded.has(tx + ',' + ty) ? TOP_OPEN : TOP_CLOSED;
 }
 
 function updateSigns() {
@@ -772,6 +1007,7 @@ function updateSigns() {
   ]);
   if (age % 8 === 0) tipIndex = (tipIndex + 1) % TIPS.length;
   s.tip.set('Tip:', [TIPS[tipIndex]]);
+  s.log.set('Update v0.9', UPDATE_LOG);
   const mins = Math.floor(profile.timePlayed / 60);
   const best = profile.bestTimes.standard;
   s.next.set('Your Records:', [
@@ -817,13 +1053,15 @@ function roundFrame(dt: number) {
   alpha = menu.isOpen ? 1 : acc / STEP;
 
   const pos = avatarWorld();
-  if (me.alive || me.falling) {
+  if ((me.alive || me.falling || replay) && !b.broken.has(myId)) {
     world.setAvatar(myId, profile.color, pos, me.facing,
       pose(Math.hypot(me.vx, me.vy), me.z > 0.01, me.falling, false, emote, me.hurtT < 0.15, me.shield > 0), dt);
   }
   // While dropping in, the camera waits near the ground so the player falls into view.
   const camY = !b.landed ? TOP_CLOSED + me.z * 0.25 : me.falling ? TOP_OPEN + Math.max(me.z, -3) : pos.y;
-  followCamera(new THREE.Vector3(pos.x, camY + 0.6, pos.z), dt);
+  world.shoulder = input.shiftLocked;
+  // With shift lock the camera aims from head height so the crosshair lands on tiles ahead.
+  followCamera(new THREE.Vector3(pos.x, camY + (input.shiftLocked ? 1.3 : 0.6), pos.z), dt);
   world.placeCamera(dt);
 
   const flagsBlock = !profile.settings.clicksIgnoreFlags;
@@ -871,9 +1109,9 @@ function handleLocal(events: GameEvent[], dt: number) {
       case 'fall': if (e.id === myId) { sfx.fall(); world.shake(6); server(`${profile.name} fell off the board!`); } break;
       case 'death':
         if (e.id !== myId || e.cause === 'mine') break;
-        world.breakAvatar(myId, null);
+        breakPlayer(myId, null);
         b.diedAt = now;
-        link?.send({ t: 'quit' });
+        link?.send({ t: 'died' });
         server(`${profile.name} fell off the edge of the world...`);
         break;
     }
@@ -884,6 +1122,11 @@ function handleLocal(events: GameEvent[], dt: number) {
 }
 
 function followCamera(target: THREE.Vector3, dt: number) {
+  if (replay && (mode === 'round' || world.spectate)) {
+    world.cam.yaw += dt * 0.5;
+    world.follow(new THREE.Vector3(replay.x + 0.5, TOP_OPEN + 0.3, replay.y + 0.5), dt);
+    return;
+  }
   if (world.spectate) {
     const f = (board?.field ?? demo?.field) as { width: number; height: number } | undefined;
     world.follow(f ? new THREE.Vector3(f.width / 2, 0, f.height / 2) : target, dt);
@@ -929,7 +1172,7 @@ function drawPeers(dt: number) {
     const onBoard = w === 'board';
     if (!onBoard) pos = world.lobbyToWorld(x, y, z);
     else {
-      if (!board || (board.dead.has(id) && !board.over)) { p.pos = null; p.tag.style.display = 'none'; continue; }
+      if (!board || board.broken.has(id)) { p.pos = null; p.tag.style.display = 'none'; continue; }
       const falling = ((b.s ?? 0) & 2) !== 0;
       pos = new THREE.Vector3(x, boardFloor(x, y, falling) + z, y);
     }
@@ -1014,10 +1257,13 @@ function endRound(m: Extract<ServerMsg, { t: 'end' }>) {
   const f = b.field;
   const n = m.mines.length;
   const step = chainStep(n);
-  b.endAt = performance.now() + (m.won ? 4500 : 3000 + (0.7 + n * step) * 1000);
+  const wait = replay ? REPLAY_TIME : 0;
+  b.endAt = performance.now() + (m.won ? 4500 : 3000 + (wait + 0.7 + n * step) * 1000);
   if (!m.won) {
     for (const [x, y] of m.mines) { f.showMine(x, y); world.armed.add(x + ',' + y); }
-    b.chain = n && profile.settings.chainExplosions ? { list: m.mines, i: 0, t: -0.7, step } : null;
+    b.chain = n && profile.settings.chainExplosions ? { list: m.mines, i: 0, t: -0.7 - wait, step } : null;
+    // A fall took the team down: no mine to look at, everyone shatters now.
+    if (!replay) for (const id of b.players) breakPlayer(id, null);
   }
   const t = m.time.toFixed(2);
   if (m.won) {
@@ -1065,6 +1311,7 @@ function endRound(m: Extract<ServerMsg, { t: 'end' }>) {
   for (const e of after.effects) if (!before.effects.includes(e)) server(`New win effect unlocked: ${WIN_EFFECTS.find(x => x.id === e)!.name}!`);
   saveProfile(profile);
   sendHello();
+  void cloudSave(false);
 }
 
 function pickLine(lines: string[]) { return lines[Math.floor(Math.random() * lines.length)]; }
@@ -1088,16 +1335,22 @@ function step(dt: number) {
   chat.tick(dt);
   input.enabled = !menu.isOpen && !chat.typing;
   hud.classList.toggle('menu-open', menu.isOpen);
-  const cam = input.takeCamera();
+  if (input.shiftLocked && (menu.isOpen || chat.typing)) input.toggleShiftLock(false);
+  setMusic(mode === 'round' ? 'round' : 'lobby');
+  const cam = input.takeCamera(dt);
   if (!menu.isOpen) world.applyCamera(cam);
   hoverState = null;
   if (mode === 'round' && board?.game.players.has(myId)) roundFrame(dt);
   else { if (mode === 'round') mode = 'lobby'; lobbyFrame(dt); }
+  tickReplay();
   if (board?.chain) tickChain(board, dt);
   drawPeers(dt);
   world.render(dt, mode === 'round' ? hoverState : null, hoverNear, fx);
   updateHud(dt);
+  renderVote();
   if (!document.hidden) profile.timePlayed += dt;
+  cloudTimer += dt;
+  if (cloudTimer > 60) { cloudTimer = 0; void cloudSave(false); }
   saveTimer += dt;
   if (saveTimer > 15) { saveTimer = 0; saveProfile(profile); }
 }

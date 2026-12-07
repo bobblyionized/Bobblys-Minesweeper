@@ -22,6 +22,9 @@ export class Input {
   private camDY = 0;
   private zoom = 0;
   enabled = true;
+  /** Shift lock: the cursor is locked to a crosshair, the mouse turns the camera, clicks aim at the centre. */
+  shiftLocked = false;
+  onShiftLock: (on: boolean) => void = () => {};
   readonly isTouch = matchMedia('(pointer: coarse)').matches;
 
   constructor(private el: HTMLElement) {
@@ -33,13 +36,26 @@ export class Input {
     });
     addEventListener('keyup', e => this.keys.delete(e.code));
     addEventListener('blur', () => { this.clearKeys(); this.stopTurning(); });
+    document.addEventListener('pointerlockchange', () => {
+      // Esc or alt-tab dropped the lock: shift lock just turns off.
+      if (this.shiftLocked && document.pointerLockElement !== el) { this.shiftLocked = false; this.onShiftLock(false); }
+    });
     document.addEventListener('mousemove', e => {
+      if (this.shiftLocked) {
+        this.camDX += e.movementX; this.camDY += e.movementY;
+        this.mouseX = innerWidth / 2; this.mouseY = innerHeight / 2; this.mouseIn = true;
+        return;
+      }
       if (this.turning) { this.camDX += e.movementX; this.camDY += e.movementY; return; }
       if (e.target !== el) return;
       this.mouseX = e.clientX; this.mouseY = e.clientY; this.mouseIn = true;
     });
     el.addEventListener('mouseleave', () => { if (!this.turning) this.mouseIn = false; });
     el.addEventListener('mousedown', e => {
+      if (this.shiftLocked) {
+        if (e.button === 0 && this.enabled) this.clicks.push({ x: innerWidth / 2, y: innerHeight / 2 });
+        return;
+      }
       if (e.button === 2) {
         this.turning = true;
         try { const r = el.requestPointerLock() as unknown as Promise<void> | undefined; r?.catch?.(() => {}); } catch { /* falls back to plain dragging */ }
@@ -89,7 +105,16 @@ export class Input {
   private stopTurning() {
     if (!this.turning) return;
     this.turning = false;
-    if (document.pointerLockElement === this.el) document.exitPointerLock();
+    if (!this.shiftLocked && document.pointerLockElement === this.el) document.exitPointerLock();
+  }
+
+  toggleShiftLock(on = !this.shiftLocked) {
+    if (this.isTouch || on === this.shiftLocked) return;
+    this.shiftLocked = on;
+    if (on) {
+      try { const r = this.el.requestPointerLock() as unknown as Promise<void> | undefined; r?.catch?.(() => { this.shiftLocked = false; this.onShiftLock(false); }); } catch { this.shiftLocked = false; }
+    } else if (document.pointerLockElement === this.el) document.exitPointerLock();
+    this.onShiftLock(this.shiftLocked);
   }
 
   /** True while the right mouse button is held to turn the camera. */
@@ -105,10 +130,10 @@ export class Input {
     if (!this.enabled) { this.jumpQueued = false; this.touchJump = false; return { mx: 0, my: 0, jump: false }; }
     let mx = 0, my = 0;
     const k = this.keys;
-    if (k.has('KeyA') || k.has('ArrowLeft')) mx -= 1;
-    if (k.has('KeyD') || k.has('ArrowRight')) mx += 1;
-    if (k.has('KeyW') || k.has('ArrowUp')) my -= 1;
-    if (k.has('KeyS') || k.has('ArrowDown')) my += 1;
+    if (k.has('KeyA')) mx -= 1;
+    if (k.has('KeyD')) mx += 1;
+    if (k.has('KeyW')) my -= 1;
+    if (k.has('KeyS')) my += 1;
     if (this.stick) {
       const dx = this.stick.x - this.stick.ox, dy = this.stick.y - this.stick.oy;
       const d = Math.hypot(dx, dy);
@@ -126,8 +151,14 @@ export class Input {
     return c;
   }
 
-  /** Camera drag (pixels) and wheel steps since the last call. */
-  takeCamera(): { dx: number; dy: number; zoom: number } {
+  /** Camera drag (in pixels, arrow keys included) and wheel steps since the last call. */
+  takeCamera(dt: number): { dx: number; dy: number; zoom: number } {
+    const k = this.keys;
+    if (this.enabled) {
+      // Left/Right turn about 2.2 rad/s, Up/Down tilt about 1.5 rad/s (the camera maps pixels to radians).
+      this.camDX += ((k.has('ArrowLeft') ? -1 : 0) + (k.has('ArrowRight') ? 1 : 0)) * 440 * dt;
+      this.camDY += ((k.has('ArrowDown') ? 1 : 0) + (k.has('ArrowUp') ? -1 : 0)) * 375 * dt;
+    }
     const r = { dx: this.camDX, dy: this.camDY, zoom: this.zoom };
     this.camDX = this.camDY = this.zoom = 0;
     return r;

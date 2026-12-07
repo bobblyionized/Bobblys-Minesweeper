@@ -27,18 +27,23 @@ export interface MenuHooks {
   quickPlay(): void;
   createPrivate(): void;
   joinCode(code: string): void;
-  playSolo(): void;
+  newPublic(): void;
+  account(): { user: string | null; busy: boolean; message: string; lastSaved: number };
+  signIn(kind: 'register' | 'login', username: string, password: string): void;
+  signOut(): void;
+  saveNow(): void;
   click(): void;
 }
 
-type Tab = 'Stats' | 'Settings' | 'Flags' | 'Customization' | 'Servers';
-const TABS: Tab[] = ['Stats', 'Settings', 'Flags', 'Customization', 'Servers'];
+type Tab = 'Stats' | 'Settings' | 'Flags' | 'Customization' | 'Servers' | 'Account';
+const TABS: Tab[] = ['Stats', 'Settings', 'Flags', 'Customization', 'Servers', 'Account'];
 const SUBS: Record<Tab, string[]> = {
   Stats: ['Overview', 'Badges'],
   Settings: ['General', 'Camera', 'Graphics', 'Interface', 'Audio'],
   Flags: ['Common', 'Rare', 'Legendary', 'Special', 'Event'],
   Customization: ['Avatar', 'Skies', 'Win Effects'],
   Servers: [],
+  Account: [],
 };
 
 type SettingDef =
@@ -55,6 +60,8 @@ const SETTINGS: Record<string, SettingDef[]> = {
     { kind: 'toggle', key: 'chainExplosions', label: 'Chain Explosions' },
   ],
   Camera: [
+    { kind: 'toggle', key: 'topDown', label: 'Top-down Mode' },
+    { kind: 'toggle', key: 'shiftLockKey', label: 'Shift Lock (Shift)' },
     { kind: 'slider', key: 'sensitivity', label: 'Sensitivity', min: 0.3, max: 2.5, step: 0.1, fmt: v => v.toFixed(1) },
     { kind: 'toggle', key: 'invertY', label: 'Invert Camera Y' },
     { kind: 'slider', key: 'fov', label: 'Field of View', min: 50, max: 100, step: 1, fmt: v => String(v) },
@@ -75,6 +82,7 @@ const SETTINGS: Record<string, SettingDef[]> = {
   ],
   Audio: [
     { kind: 'slider', key: 'volume', label: 'Master Volume', min: 0, max: 1, step: 0.01, fmt: v => Math.round(v * 100) + '%' },
+    { kind: 'slider', key: 'musicVolume', label: 'Music Volume', min: 0, max: 1, step: 0.01, fmt: v => Math.round(v * 100) + '%' },
     { kind: 'toggle', key: 'uiSounds', label: 'UI Sounds' },
   ],
 };
@@ -145,6 +153,7 @@ export class Menu {
       case 'Flags': return this.flagsBody(p, sub);
       case 'Customization': return sub === 'Skies' ? this.skiesBody(p) : sub === 'Win Effects' ? this.effectsBody(p) : this.avatarBody(p);
       case 'Servers': return this.serversBody();
+      case 'Account': return this.accountBody();
     }
   }
 
@@ -182,7 +191,7 @@ export class Menu {
       return this.sliderRow(d.label, 's-' + d.key, d.min, d.max, d.step, v, d.fmt(v));
     }).join('');
     const reset = sub === 'General' ? `<div class="m-end"><button class="m-btn danger" data-reset>Reset all progress</button></div>` : '';
-    const help = sub === 'Camera' ? `<p class="m-note">Hold right mouse to turn the camera. Scroll to zoom. Cameralock keeps the camera still and facing north.</p>` : '';
+    const help = sub === 'Camera' ? `<p class="m-note">Hold right mouse or use the arrow keys to turn and tilt the camera. Shift turns on shift lock (the mouse turns the camera, aim with the crosshair). Scroll to zoom. Top-down mode looks straight down with north up.</p>` : '';
     return rows + help + reset;
   }
 
@@ -233,26 +242,41 @@ export class Menu {
     }).join('')}</div>`;
   }
 
+  private accountBody() {
+    const a = this.h.account();
+    const msg = a.message ? `<p class="m-note acct-msg">${esc(a.message)}</p>` : '';
+    if (a.user) {
+      const when = a.lastSaved ? new Date(a.lastSaved).toLocaleTimeString() : 'not yet this session';
+      return `<div class="m-stats"><div>Signed in as ${esc(a.user)}</div></div>
+        <p class="m-note">Your progress saves to the cloud after every round and once a minute. Last cloud save: ${when}.</p>
+        <div class="m-end srv-actions"><button class="m-btn" data-savenow ${a.busy ? 'disabled' : ''}>Save now</button><button class="m-btn danger" data-signout>Log out</button></div>${msg}`;
+    }
+    return `<p class="m-note">Sign in to keep your wins, flags and skies on any device. There is no email, so pick a password you will remember: a forgotten password can't be recovered.</p>
+      <div class="m-row set"><span class="lbl">Username:</span><input class="m-text" maxlength="16" data-acct-user autocomplete="username" spellcheck="false"></div>
+      <div class="m-row set"><span class="lbl">Password:</span><input class="m-text" type="password" maxlength="200" data-acct-pass autocomplete="current-password"></div>
+      <div class="m-end srv-actions"><button class="m-btn" data-signup ${a.busy ? 'disabled' : ''}>Sign up</button><button class="m-btn" data-login ${a.busy ? 'disabled' : ''}>Log in</button></div>${msg}`;
+  }
+
   private serversBody() {
     const s = this.h.servers();
     const cur = s.kind === 'solo' ? 'Sky Island (Solo)' : s.room.startsWith('p-') ? `Private server (code ${esc(s.room.slice(2))})` : `Server ${esc(s.room.slice(2))}`;
     const list = s.rooms === null
       ? `<p class="m-note">${s.error ? 'Could not reach the online servers.' : 'Looking for servers...'}</p>`
       : s.rooms.length === 0 ? '<p class="m-note">No public servers are running. Quick Play starts a new one.</p>'
-      : s.rooms.map(r => `<div class="m-row srv"><span>Server ${esc(r.id.slice(2))}</span><span>${r.n} / 5</span><span>${r.phase === 'round' ? 'In a round' : 'Lobby'}${r.region ? ' &middot; ' + esc(r.region) : ''}</span>
-          ${r.id === s.room ? '<span class="here">You are here</span>' : `<button class="m-btn" data-join="${esc(r.id)}" ${r.n >= 5 ? 'disabled' : ''}>${r.n >= 5 ? 'Full' : 'Join'}</button>`}</div>`).join('');
+      : s.rooms.map(r => `<div class="m-row srv"><span>Server ${esc(r.id.slice(2))}</span><span>${r.n} / 6</span><span>${r.phase === 'round' ? 'In a round' : 'Lobby'}${r.region ? ' &middot; ' + esc(r.region) : ''}</span>
+          ${r.id === s.room ? '<span class="here">You are here</span>' : `<button class="m-btn" data-join="${esc(r.id)}" ${r.n >= 6 ? 'disabled' : ''}>${r.n >= 6 ? 'Full' : 'Join'}</button>`}</div>`).join('');
     return `
       <div class="m-row head"><span>You are on</span><span>Players</span><span>Info</span><span></span></div>
-      <div class="m-row srv"><span>${cur}</span><span>${s.players} / ${s.kind === 'solo' ? 1 : 5}</span><span>${esc(s.region || '--')} &middot; ${fmtAge(s.age)}</span><span class="here">Here</span></div>
+      <div class="m-row srv"><span>${cur}</span><span>${s.players} / ${s.kind === 'solo' ? 1 : 6}</span><span>${esc(s.region || '--')} &middot; ${fmtAge(s.age)}</span><span class="here">Here</span></div>
       <div class="m-end srv-actions">
         <button class="m-btn" data-quick>Quick Play</button>
         <button class="m-btn" data-private>New Private Server</button>
-        <button class="m-btn" data-solo ${s.kind === 'solo' ? 'disabled' : ''}>Play Solo</button>
+        <button class="m-btn" data-newpublic>New Public Server</button>
       </div>
       <div class="m-row code-row"><span class="lbl">Join with a code:</span><input class="m-text" maxlength="10" data-codebox spellcheck="false"><button class="m-btn" data-code>Join</button></div>
       <div class="m-row head"><span>Public servers</span><span>Players</span><span>Status</span><span><button class="m-btn small-btn" data-refresh>Refresh</button></span></div>
       ${list}
-      <p class="m-note">Up to 5 players per server. Wins in private servers still count. Theme: ${esc(s.theme)}.</p>`;
+      <p class="m-note">Up to 6 players per server. Opening the game joins the busiest public server with room. Wins in private servers still count. Theme: ${esc(s.theme)}.</p>`;
   }
   private onClick(e: Event) {
     const t = (e.target as HTMLElement).closest<HTMLButtonElement>('button');
@@ -264,7 +288,15 @@ export class Menu {
     if (d.join) { this.close(); this.h.joinRoom(d.join); return; }
     if ('quick' in d) { this.close(); this.h.quickPlay(); return; }
     if ('private' in d) { this.close(); this.h.createPrivate(); return; }
-    if ('solo' in d) { this.close(); this.h.playSolo(); return; }
+    if ('newpublic' in d) { this.close(); this.h.newPublic(); return; }
+    if ('signup' in d || 'login' in d) {
+      const u = (this.el.querySelector('[data-acct-user]') as HTMLInputElement | null)?.value ?? '';
+      const pw = (this.el.querySelector('[data-acct-pass]') as HTMLInputElement | null)?.value ?? '';
+      this.h.signIn('signup' in d ? 'register' : 'login', u, pw);
+      return;
+    }
+    if ('signout' in d) { this.h.signOut(); return; }
+    if ('savenow' in d) { this.h.saveNow(); return; }
     if ('refresh' in d) { this.h.refreshServers(); return; }
     if ('code' in d) {
       const v = (this.el.querySelector('[data-codebox]') as HTMLInputElement | null)?.value.trim() ?? '';

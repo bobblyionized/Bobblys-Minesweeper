@@ -6,6 +6,9 @@ export interface Settings {
   colorblind: boolean;
   shake: boolean;
   cameraLock: boolean;
+  topDown: boolean;
+  shiftLockKey: boolean;
+  musicVolume: number;
   clicksIgnoreFlags: boolean;
   clockTime: number;
   selectionBox: boolean;
@@ -51,7 +54,7 @@ const VER = 3;
 export function defaultSettings(): Settings {
   return {
     volume: 0.6, uiSounds: true, colorblind: false, shake: true,
-    cameraLock: false, clicksIgnoreFlags: false, clockTime: 14,
+    cameraLock: false, topDown: false, shiftLockKey: true, musicVolume: 0.35, clicksIgnoreFlags: false, clockTime: 14,
     selectionBox: true, selectionHue: 210, sensitivity: 1,
     invertY: false, fov: 70, shadows: false, pixelSize: 3, particles: true, showFps: false,
     showChat: true, showPeople: true, showHotbar: true, showNames: true, chainExplosions: true,
@@ -73,7 +76,15 @@ export function loadProfile(): Profile {
   try {
     const raw = localStorage.getItem(KEY);
     if (!raw) return defaultProfile();
-    const p = { ...defaultProfile(), ver: 1, ...JSON.parse(raw) } as Profile;
+    return normalizeProfile(JSON.parse(raw));
+  } catch { return defaultProfile(); }
+}
+
+/** Fills in anything missing from a saved profile (local or cloud) and drops unknown flags and badges. */
+export function normalizeProfile(raw: unknown): Profile {
+  try {
+    if (!raw || typeof raw !== 'object') return defaultProfile();
+    const p = { ...defaultProfile(), ver: 1, ...(raw as Partial<Profile>) } as Profile;
     p.settings = { ...defaultSettings(), ...p.settings };
     p.dupes = { ...defaultProfile().dupes, ...p.dupes };
     if (p.ver < 2) p.settings.shadows = false;

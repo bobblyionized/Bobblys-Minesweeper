@@ -4,7 +4,7 @@ import type { Particles } from '../render/particles';
 import { skinById, type FlagSkin } from '../render/palette';
 import { Avatar, type AvatarPose } from './avatar';
 import { BoardMesh } from './board';
-import { Lobby, LOBBY_D } from './lobby';
+import { Lobby, LOBBY_CZ, PRACTICE } from './lobby';
 import { Sky, skyById, type Lighting } from './sky';
 
 export interface WorldOptions {
@@ -20,12 +20,16 @@ export interface WorldOptions {
   sensitivity: number;
   invertY: boolean;
   particles: boolean;
+  /** Straight-down camera that follows the player with north up. */
+  topDown: boolean;
 }
 
 interface Debris { mesh: THREE.Mesh; v: THREE.Vector3; spin: THREE.Vector3; life: number }
 
 const DEFAULT_PITCH = 0.72;
 const DEFAULT_DIST = 9;
+/** How far right of the player the camera sits during shift lock. */
+const SHOULDER = 1.1;
 
 export class World {
   readonly renderer: THREE.WebGLRenderer;
@@ -35,6 +39,11 @@ export class World {
   readonly lobby = new Lobby();
   readonly exploded = new Set<string>();
   readonly armed = new Set<string>();
+  /** The little practice board in the lobby, drawn only for this player. */
+  readonly practice = new BoardMesh();
+  practiceGame: Game | null = null;
+  readonly practiceExploded = new Set<string>();
+  practiceHover: [number, number] | null = null;
   skinFor: (owner: string) => FlagSkin = () => skinById('classic');
   private sky = new Sky();
   private hemi = new THREE.HemisphereLight('#ffffff', '#888888', 1);
@@ -53,12 +62,15 @@ export class World {
   game: Game | null = null;
   opts: WorldOptions = {
     shadows: false, pixelSize: 3, fov: 70, colorblind: false, selection: true, selectionHue: 210,
-    shake: true, cameraLock: false, sensitivity: 1, invertY: false, particles: true,
+    shake: true, cameraLock: false, sensitivity: 1, invertY: false, particles: true, topDown: false,
   };
   skyId = 'default';
   clock = 14;
   cam = { yaw: 0, pitch: DEFAULT_PITCH, dist: DEFAULT_DIST, target: new THREE.Vector3(8, 0, 8) };
   spectate = false;
+  /** Shift lock is on: the camera sits over the right shoulder so the centre of the screen is free to aim. */
+  shoulder = false;
+  private shoulderK = 0;
   private shakeT = 0;
   private shakeMag = 0;
   private time = 0;
@@ -71,6 +83,8 @@ export class World {
     this.camera = new THREE.PerspectiveCamera(70, 1, 0.05, 900);
     this.overlay = overlay.getContext('2d')!;
     this.scene.add(this.sky.mesh, this.hemi, this.sun, this.sun.target, this.board.group, this.lobby.group);
+    this.practice.group.position.set(PRACTICE.x, 0, PRACTICE.z);
+    this.lobby.group.add(this.practice.group);
     this.sun.castShadow = false;
     this.sun.shadow.mapSize.set(2048, 2048);
     const sc = this.sun.shadow.camera;
@@ -126,7 +140,7 @@ export class World {
     this.board.group.visible = !!game;
     if (!game) return;
     const f = game.field as unknown as { width: number; height: number };
-    this.lobby.group.position.set(f.width + 5, 5, f.height / 2 - LOBBY_D / 2 + 1);
+    this.lobby.group.position.set(f.width + 5, 5, f.height / 2 - LOBBY_CZ);
   }
 
   lobbyToWorld(x: number, z: number, y = 0): THREE.Vector3 {
@@ -136,9 +150,10 @@ export class World {
 
   applyCamera(c: { dx: number; dy: number; zoom: number }) {
     const s = this.opts.sensitivity;
-    if (!this.opts.cameraLock || this.spectate) {
+    const topDown = this.opts.topDown && !this.spectate;
+    if (!topDown && (!this.opts.cameraLock || this.spectate || this.shoulder)) {
       this.cam.yaw -= c.dx * 0.005 * s;
-      this.cam.pitch = clamp(this.cam.pitch + c.dy * 0.004 * s * (this.opts.invertY ? -1 : 1), 0.12, 1.5);
+      this.cam.pitch = clamp(this.cam.pitch + c.dy * 0.004 * s * (this.opts.invertY ? -1 : 1), this.shoulder ? 0.05 : 0.12, 1.5);
     }
     if (c.zoom) this.cam.dist = clamp(this.cam.dist * Math.pow(1.12, c.zoom), 3, this.spectate ? 90 : 45);
   }
@@ -152,7 +167,8 @@ export class World {
   resetCamera() { this.cam.pitch = DEFAULT_PITCH; this.cam.dist = DEFAULT_DIST; }
 
   follow(target: THREE.Vector3, dt: number, snap = false) {
-    if (this.opts.cameraLock && !this.spectate) {
+    if (this.opts.topDown && !this.spectate) this.cam.yaw = 0;
+    else if (this.opts.cameraLock && !this.spectate && !this.shoulder) {
       const d = Math.atan2(Math.sin(-this.cam.yaw), Math.cos(-this.cam.yaw));
       this.cam.yaw += d * Math.min(1, dt * 6);
       this.cam.pitch += (1.05 - this.cam.pitch) * Math.min(1, dt * 6);
@@ -163,13 +179,23 @@ export class World {
 
   /** Puts the camera where it belongs this frame. Call before picking so the aim matches what is drawn. */
   placeCamera(dt: number) {
-    const t = this.cam.target;
-    const cp = Math.cos(this.cam.pitch);
-    this.camera.position.set(
-      t.x + Math.sin(this.cam.yaw) * cp * this.cam.dist,
-      t.y + Math.sin(this.cam.pitch) * this.cam.dist,
-      t.z + Math.cos(this.cam.yaw) * cp * this.cam.dist,
-    );
+    const topDown = this.opts.topDown && !this.spectate;
+    this.shoulderK += ((this.shoulder && !topDown && !this.spectate ? 1 : 0) - this.shoulderK) * Math.min(1, dt * 10);
+    const t = this.cam.target.clone();
+    if (this.shoulderK > 0.001) t.addScaledVector(new THREE.Vector3(Math.cos(this.cam.yaw), 0, -Math.sin(this.cam.yaw)), SHOULDER * this.shoulderK);
+    if (topDown) {
+      // Looking straight down, 'up' on screen has to be north instead of the sky.
+      this.camera.up.set(0, 0, -1);
+      this.camera.position.set(t.x, t.y + this.cam.dist * 1.2, t.z);
+    } else {
+      this.camera.up.set(0, 1, 0);
+      const cp = Math.cos(this.cam.pitch);
+      this.camera.position.set(
+        t.x + Math.sin(this.cam.yaw) * cp * this.cam.dist,
+        t.y + Math.sin(this.cam.pitch) * this.cam.dist,
+        t.z + Math.cos(this.cam.yaw) * cp * this.cam.dist,
+      );
+    }
     if (this.shakeT > 0) {
       this.shakeT -= dt;
       const m = this.shakeMag * Math.max(0, this.shakeT / 0.3) * 0.015;
@@ -195,6 +221,14 @@ export class World {
     const ray = new THREE.Raycaster();
     ray.setFromCamera(new THREE.Vector2(px / this.w * 2 - 1, -(py / this.h) * 2 + 1), this.camera);
     return this.board.pick(this.game, ray.ray.origin, ray.ray.direction, flagsBlock);
+  }
+
+  /** The practice-board tile under a screen point. */
+  pickPractice(px: number, py: number, flagsBlock: boolean): [number, number] | null {
+    if (!this.practiceGame) return null;
+    const ray = new THREE.Raycaster();
+    ray.setFromCamera(new THREE.Vector2(px / this.w * 2 - 1, -(py / this.h) * 2 + 1), this.camera);
+    return this.practice.pick(this.practiceGame, ray.ray.origin, ray.ray.direction, flagsBlock);
   }
 
   shake(mag: number) {
@@ -257,6 +291,14 @@ export class World {
     if (this.game) {
       this.board.update(this.game, {
         colorblind: this.opts.colorblind, exploded: this.exploded, armed: this.armed, hover, hoverNear,
+        selection: this.opts.selection, selectionColor: new THREE.Color().setHSL(this.opts.selectionHue / 360, 0.85, 0.55),
+        skinFor: this.skinFor,
+      });
+    }
+    this.practice.group.visible = !!this.practiceGame;
+    if (this.practiceGame) {
+      this.practice.update(this.practiceGame, {
+        colorblind: this.opts.colorblind, exploded: this.practiceExploded, armed: new Set(), hover: this.practiceHover, hoverNear: true,
         selection: this.opts.selection, selectionColor: new THREE.Color().setHSL(this.opts.selectionHue / 360, 0.85, 0.55),
         skinFor: this.skinFor,
       });

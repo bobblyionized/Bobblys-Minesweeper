@@ -17,17 +17,131 @@ function makeCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingCo
   return [c, c.getContext('2d')!];
 }
 
-/** White number glyphs 1-8; the tile tints them per instance. Index 0 is unused. */
+// ---------------------------------------------------------------------------
+// Pixel art: tiny textures drawn pixel by pixel and shown with crisp nearest filtering.
+
+/** A small texture drawn on a size x size grid, shown without smoothing. */
+export function pixelTex(size: number, draw: (px: (x: number, y: number, c: string) => void, g: CanvasRenderingContext2D) => void, h = size): THREE.CanvasTexture {
+  const [c, g] = makeCanvas(size, h);
+  draw((x, y, col) => { g.fillStyle = col; g.fillRect(x, y, 1, 1); }, g);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.magFilter = THREE.NearestFilter;
+  t.minFilter = THREE.NearestFilter;
+  t.generateMipmaps = false;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  return t;
+}
+
+/** Deterministic noise so textures look the same every load. */
+function rng(seed: number) {
+  let s = seed >>> 0;
+  return () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+}
+
+const cache = new Map<string, THREE.CanvasTexture>();
+function cached(key: string, make: () => THREE.CanvasTexture) {
+  let t = cache.get(key);
+  if (!t) { t = make(); cache.set(key, t); }
+  return t;
+}
+
+/** Light speckled texture for tile tops; the tile colour tints it. */
+export const tileTopTex = () => cached('tileTop', () => pixelTex(16, px => {
+  const r = rng(7);
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+    const v = r();
+    px(x, y, v < 0.12 ? '#d9d9d9' : v < 0.2 ? '#ffffff' : v < 0.26 ? '#e8e8e8' : '#f2f2f2');
+  }
+}));
+
+/** Dirt with a grass lip, for the sides of the board's tile columns. */
+export const dirtSideTex = () => cached('dirtSide', () => pixelTex(16, px => {
+  const r = rng(11);
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+    const v = r();
+    if (y < 3 || (y === 3 && v < 0.5)) px(x, y, v < 0.3 ? '#6fa84a' : '#86bf5c');
+    else px(x, y, v < 0.15 ? '#5b3d26' : v < 0.3 ? '#8a6240' : v < 0.36 ? '#9a7a5a' : '#74512f');
+  }
+}));
+
+export const stoneTex = () => cached('stone', () => pixelTex(16, px => {
+  const r = rng(23);
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+    const seam = y % 8 === 0 || (x + (Math.floor(y / 8) % 2) * 8) % 16 === 0;
+    const v = r();
+    px(x, y, seam ? '#a99ea4' : v < 0.15 ? '#cfc4ca' : v < 0.3 ? '#e2d9dd' : '#d8cdd2');
+  }
+}));
+
+export const plankTex = () => cached('plank', () => pixelTex(16, px => {
+  const r = rng(31);
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+    const v = r();
+    px(x, y, y % 4 === 0 ? '#7a5230' : v < 0.2 ? '#a8743f' : v < 0.3 ? '#c28c52' : '#b47e46');
+  }
+}));
+
+export const leafTex = () => cached('leaf', () => pixelTex(16, px => {
+  const r = rng(41);
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+    const v = r();
+    px(x, y, v < 0.2 ? '#3f8a34' : v < 0.45 ? '#5cb04a' : v < 0.55 ? '#7ccc5e' : '#4e9e3e');
+  }
+}));
+
+export const grassTex = () => cached('grass', () => pixelTex(16, px => {
+  const r = rng(53);
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+    const v = r();
+    px(x, y, v < 0.15 ? '#6fae4c' : v < 0.3 ? '#9ad070' : v < 0.34 ? '#b8e08c' : '#86c25e');
+  }
+}));
+
+export const waterTex = () => cached('water', () => pixelTex(16, px => {
+  const r = rng(61);
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+    const v = r();
+    px(x, y, (y + Math.floor(x / 4)) % 6 === 0 ? '#bfe6ff' : v < 0.25 ? '#3d8fd6' : '#4fa3e6');
+  }
+}));
+
+export const dirtTex = () => cached('dirt', () => pixelTex(16, px => {
+  const r = rng(71);
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+    const v = r();
+    px(x, y, v < 0.15 ? '#5b3d26' : v < 0.3 ? '#8a6240' : v < 0.36 ? '#6a6a70' : '#74512f');
+  }
+}));
+
+/** Character body: light speckle with a darker pixel edge, tinted by the player's colour. */
+export const bodyTex = () => cached('body', () => pixelTex(8, px => {
+  const r = rng(83);
+  for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) {
+    const edge = x === 0 || y === 0 || x === 7 || y === 7;
+    px(x, y, edge ? '#b8b8b8' : r() < 0.2 ? '#e6e6e6' : '#f6f6f6');
+  }
+}));
+
+/** 5x7 pixel digits. */
+const DIGITS: Record<number, string[]> = {
+  1: ['..#..', '.##..', '..#..', '..#..', '..#..', '..#..', '.###.'],
+  2: ['.###.', '#...#', '....#', '...#.', '..#..', '.#...', '#####'],
+  3: ['####.', '....#', '....#', '.###.', '....#', '....#', '####.'],
+  4: ['...#.', '..##.', '.#.#.', '#..#.', '#####', '...#.', '...#.'],
+  5: ['#####', '#....', '####.', '....#', '....#', '#...#', '.###.'],
+  6: ['.###.', '#....', '#....', '####.', '#...#', '#...#', '.###.'],
+  7: ['#####', '....#', '...#.', '..#..', '.#...', '.#...', '.#...'],
+  8: ['.###.', '#...#', '#...#', '.###.', '#...#', '#...#', '.###.'],
+};
+
+/** White pixel number glyphs 1-8; the tile tints them per instance. Index 0 is unused. */
 export function numberTextures(): THREE.Texture[] {
   const out: THREE.Texture[] = [new THREE.Texture()];
   for (let n = 1; n <= 8; n++) {
-    const [c, g] = makeCanvas(128, 128);
-    g.font = `700 104px ${FONT}`;
-    g.textAlign = 'center';
-    g.textBaseline = 'middle';
-    g.fillStyle = '#fff';
-    g.fillText(String(n), 64, 70);
-    out.push(canvasTex(c));
+    out.push(pixelTex(9, px => {
+      DIGITS[n].forEach((row, y) => [...row].forEach((ch, x) => { if (ch === '#') px(x + 2, y + 1, '#ffffff'); }));
+    }));
   }
   return out;
 }
@@ -110,7 +224,11 @@ export function clothTexture(skin: FlagSkin): THREE.Texture {
     for (const [x, y, r] of [[30, 28, 11], [76, 22, 8], [96, 60, 13], [44, 68, 9], [110, 24, 6]]) { g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill(); }
     g.globalCompositeOperation = 'source-over';
   }
-  return canvasTex(c);
+  // Sample the pattern down to a 16 x 12 pixel grid so the cloth looks like pixel art.
+  return pixelTex(16, (_px, small) => {
+    small.imageSmoothingEnabled = false;
+    small.drawImage(c, 0, 0, 16, 12);
+  }, 12);
 }
 
 /** A sign face whose text can be rewritten. */

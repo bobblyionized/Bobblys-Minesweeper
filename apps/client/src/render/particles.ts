@@ -51,14 +51,14 @@ export class Particles {
     }
   }
 
-  explosion(x: number, y: number, chunks = 30) {
-    this.list.push({ x: x + 0.5, y: y + 0.5, z: 0.3, vx: 0, vy: 0, vz: 0, life: 0.55, max: 0.55, size: 2.4, color: '#ffb02a', kind: 'ring', sphere: true });
-    this.list.push({ x: x + 0.5, y: y + 0.5, z: 0.3, vx: 0, vy: 0, vz: 0, life: 0.38, max: 0.38, size: 1.3, color: '#ff5a1a', kind: 'ring', sphere: true });
+  explosion(x: number, y: number, chunks = 30, z = 0) {
+    this.list.push({ x: x + 0.5, y: y + 0.5, z: z + 0.3, vx: 0, vy: 0, vz: 0, life: 0.55, max: 0.55, size: 2.4, color: '#ffb02a', kind: 'ring', sphere: true });
+    this.list.push({ x: x + 0.5, y: y + 0.5, z: z + 0.3, vx: 0, vy: 0, vz: 0, life: 0.38, max: 0.38, size: 1.3, color: '#ff5a1a', kind: 'ring', sphere: true });
     const colors = ['#2a2033', '#5b4a6c', '#ff6a2a', '#ffd23f', '#a2d47a'];
     for (let i = 0; i < chunks; i++) {
       const a = Math.random() * Math.PI * 2, s = 1.5 + Math.random() * 4;
       this.list.push({
-        x: x + 0.5, y: y + 0.5, z: 0.2, vx: Math.cos(a) * s, vy: Math.sin(a) * s, vz: 3 + Math.random() * 5,
+        x: x + 0.5, y: y + 0.5, z: z + 0.2, vx: Math.cos(a) * s, vy: Math.sin(a) * s, vz: 3 + Math.random() * 5,
         life: 0.9 + Math.random() * 0.6, max: 1.5, size: 0.07 + Math.random() * 0.1,
         color: colors[i % colors.length], kind: 'chunk',
       });
@@ -75,12 +75,12 @@ export class Particles {
     }
   }
 
-  confetti(cx: number, cy: number, spread: number) {
+  confetti(cx: number, cy: number, spread: number, z = 0) {
     const colors = ['#ef5a6f', '#4f9cf0', '#5cc67a', '#ffcf3f', '#b07cf0', '#ff9a3c'];
     for (let i = 0; i < 160; i++) {
       const a = Math.random() * Math.PI * 2;
       this.list.push({
-        x: cx + (Math.random() - 0.5) * spread, y: cy + (Math.random() - 0.5) * spread, z: 3 + Math.random() * 4,
+        x: cx + (Math.random() - 0.5) * spread, y: cy + (Math.random() - 0.5) * spread, z: z + 3 + Math.random() * 4,
         vx: Math.cos(a) * 0.8, vy: Math.sin(a) * 0.8, vz: 2 + Math.random() * 3,
         life: 2.5 + Math.random(), max: 3.5, size: 0.09, color: colors[i % colors.length], kind: 'spark',
       });

@@ -2,7 +2,8 @@ import * as THREE from 'three';
 import { countAt, type Game } from '@bobbly/sim';
 import { NUMBER_COLORS, NUMBER_COLORS_CB, PAL, type FlagSkin } from '../render/palette';
 import { FLAG_HEIGHT, makeFlag } from './flags';
-import { numberTextures } from './textures';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { dirtSideTex, numberTextures, tileTopTex } from './textures';
 
 export const TOP_CLOSED = 0.14;
 export const TOP_OPEN = 0;
@@ -48,9 +49,15 @@ function writeMatrix(arr: Float32Array, i: number, x: number, y: number, z: numb
 
 function writeColor(arr: Float32Array, i: number, c: THREE.Color) { arr[i * 3] = c.r; arr[i * 3 + 1] = c.g; arr[i * 3 + 2] = c.b; }
 
+/** A shape made of stacked boxes: [width, height, depth, y of the bottom]. */
+function voxel(parts: Array<[number, number, number, number]>) {
+  return mergeGeometries(parts.map(([w, h, d, y]) => new THREE.BoxGeometry(w, h, d).translate(0, y + h / 2, 0)));
+}
+
 export class BoardMesh {
   readonly group = new THREE.Group();
   private tiles: THREE.InstancedMesh;
+  private tops: THREE.InstancedMesh;
   private numbers: THREE.InstancedMesh[] = [];
   private mineBase: THREE.InstancedMesh;
   private mineDome: THREE.InstancedMesh;
@@ -59,7 +66,12 @@ export class BoardMesh {
   private flags = new Map<string, { g: THREE.Group; skin: string }>();
 
   constructor() {
-    this.tiles = instanced(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshLambertMaterial(), CAP);
+    // Columns show pixel dirt on their sides; a separate tinted top plane carries the checker colours.
+    this.tiles = instanced(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshLambertMaterial({ map: dirtSideTex() }), CAP, false);
+    const topGeo = new THREE.PlaneGeometry(1, 1);
+    topGeo.rotateX(-Math.PI / 2);
+    this.tops = instanced(topGeo, new THREE.MeshLambertMaterial({ map: tileTopTex(), polygonOffset: true, polygonOffsetFactor: -1 }), CAP);
+    this.tops.receiveShadow = true;
     this.tiles.castShadow = true;
     this.tiles.receiveShadow = true;
     const plane = new THREE.PlaneGeometry(0.8, 0.8);
@@ -71,11 +83,9 @@ export class BoardMesh {
       m.renderOrder = 2;
       this.numbers.push(m);
     }
-    const baseGeo = new THREE.CylinderGeometry(0.3, 0.33, 0.09, 16);
-    baseGeo.translate(0, 0.045, 0);
-    const domeGeo = new THREE.SphereGeometry(0.2, 14, 8, 0, Math.PI * 2, 0, Math.PI / 2);
-    domeGeo.scale(1, 0.7, 1);
-    domeGeo.translate(0, 0.08, 0);
+    // Landmine built from stacked boxes: a dark stepped base and a red stepped dome.
+    const baseGeo = voxel([[0.62, 0.05, 0.62, 0], [0.5, 0.05, 0.5, 0.05]]);
+    const domeGeo = voxel([[0.36, 0.07, 0.36, 0.1], [0.24, 0.06, 0.24, 0.17], [0.1, 0.04, 0.1, 0.23]]);
     this.mineBase = instanced(baseGeo, new THREE.MeshLambertMaterial({ color: '#4a4a52' }), 1024, false);
     this.mineDome = instanced(domeGeo, new THREE.MeshLambertMaterial({ color: '#e0262b' }), 1024, false);
     for (let i = 0; i < 4; i++) {
@@ -84,7 +94,7 @@ export class BoardMesh {
       this.selection.add(bar);
     }
     this.selection.visible = false;
-    this.group.add(this.tiles, ...this.numbers.slice(1), this.mineBase, this.mineDome, this.selection);
+    this.group.add(this.tiles, this.tops, ...this.numbers.slice(1), this.mineBase, this.mineDome, this.selection);
   }
 
   static top(game: Game, x: number, y: number): number {
@@ -95,7 +105,8 @@ export class BoardMesh {
     const f = game.field;
     const fd = f as unknown as { width: number; height: number };
     const colors = v.colorblind ? NUMBER_COLORS_CB : NUMBER_COLORS;
-    const tm = this.tiles.instanceMatrix.array as Float32Array, tc = this.tiles.instanceColor!.array as Float32Array;
+    const tm = this.tiles.instanceMatrix.array as Float32Array;
+    const pm = this.tops.instanceMatrix.array as Float32Array, tc = this.tops.instanceColor!.array as Float32Array;
     const bm = this.mineBase.instanceMatrix.array as Float32Array, dm = this.mineDome.instanceMatrix.array as Float32Array;
     const nCount = new Array(9).fill(0);
     let ti = 0, mi = 0;
@@ -113,6 +124,7 @@ export class BoardMesh {
       const top = revealed || blown ? TOP_OPEN : TOP_CLOSED;
       const c = blown ? col(PAL.scorched) : col(revealed ? (light ? PAL.openA : PAL.openB) : (light ? PAL.closedA : PAL.closedB));
       writeMatrix(tm, ti, cx, (top + BOTTOM) / 2, cz, top - BOTTOM);
+      writeMatrix(pm, ti, cx, top + 0.001, cz);
       writeColor(tc, ti, c);
       ti++;
 
@@ -147,10 +159,10 @@ export class BoardMesh {
     }
     for (const [k, fl] of this.flags) if (!seen.has(k)) { this.group.remove(fl.g); this.flags.delete(k); }
 
-    this.tiles.count = ti;
+    this.tiles.count = this.tops.count = ti;
     this.tiles.instanceMatrix.needsUpdate = true;
-    this.tiles.instanceColor!.needsUpdate = true;
-    this.tiles.computeBoundingSphere();
+    this.tops.instanceMatrix.needsUpdate = true;
+    this.tops.instanceColor!.needsUpdate = true;
     this.mineBase.count = this.mineDome.count = mi;
     this.mineBase.instanceMatrix.needsUpdate = this.mineDome.instanceMatrix.needsUpdate = true;
     for (let n = 1; n <= 8; n++) {
@@ -172,7 +184,9 @@ export class BoardMesh {
    * The tile a ray hits, walking the grid cell by cell and testing each column's real height.
    * With flagsBlock, a flag's height counts too, so clicking a flag picks its tile.
    */
-  pick(game: Game, o: THREE.Vector3, d: THREE.Vector3, flagsBlock: boolean): [number, number] | null {
+  pick(game: Game, origin: THREE.Vector3, d: THREE.Vector3, flagsBlock: boolean): [number, number] | null {
+    // The board can sit away from the origin (the lobby practice board), so work in its own space.
+    const o = origin.clone().sub(this.group.getWorldPosition(new THREE.Vector3()));
     const f = game.field;
     if (d.y >= -1e-6) return null;
     const maxH = flagsBlock ? FLAG_HEIGHT : TOP_CLOSED;

@@ -6,9 +6,13 @@ import { FLAG_REACH } from './player';
  * Cloudflare Durable Object for online rooms and inside the browser for solo play.
  */
 
-export const MAX_PLAYERS = 5;
+export const MAX_PLAYERS = 6;
 export const START_HOLD = 3;
 export const DROP_HEIGHT = 14;
+/** Seconds the camera shows the mine that ended the round before the chain starts. */
+export const REPLAY_TIME = 1.6;
+export const VOTE_TIME = 30;
+export const KICK_BAN_MS = 10 * 60 * 1000;
 
 export interface PlayerInfo { id: string; name: string; color: string; flag: string; wins: number }
 
@@ -22,13 +26,17 @@ export interface PosMsg {
 }
 
 export type ClientMsg =
-  | { t: 'hello'; name: string; color: string; flag: string; wins: number }
+  | { t: 'hello'; name: string; color: string; flag: string; wins: number; did?: string }
   | ({ t: 'pos' } & PosMsg)
   | { t: 'pad'; on: boolean }
   | { t: 'step'; cells: Array<[number, number]> }
   | { t: 'flag'; x: number; y: number }
   | { t: 'chat'; text: string }
-  | { t: 'quit' };
+  | { t: 'quit' }
+  /** The player died without a mine (fell off); the whole team goes down. */
+  | { t: 'died' }
+  | { t: 'votekick'; target: string }
+  | { t: 'ballot'; yes: boolean };
 
 export interface RoundSnap {
   w: number; h: number; mines: number;
@@ -58,19 +66,24 @@ export type ServerMsg =
   | { t: 'end'; won: boolean; time: number; mvp: string | null; tiles: Record<string, number>; mines: Array<[number, number]>; alive: string[] }
   | { t: 'chat'; id: string; text: string }
   | { t: 'full' }
+  /** left is seconds remaining, so clients don't depend on the server's clock. */
+  | { t: 'vote'; target: string; by: string; yes: number; no: number; need: number; left: number }
+  | { t: 'voteend'; target: string; passed: boolean }
+  | { t: 'kicked' }
   /** Sent by the host, not the room rules: where the server is. */
   | { t: 'meta'; region: string };
 
-export function roomBoard(n: number) {
-  return n <= 1 ? { width: 26, height: 26, mines: 100 }
-    : n <= 3 ? { width: 30, height: 30, mines: 134 }
-    : { width: 34, height: 34, mines: 172 };
+/** Every round uses the same board, however many players there are. */
+export function roomBoard() {
+  return { width: 26, height: 26, mines: 100 };
 }
 
 /** Seconds between chain explosions after a loss; clients use the same timing. */
 export function chainStep(count: number) { return Math.max(0.02, Math.min(0.1, 3 / Math.max(1, count))); }
 
-interface Member { info: PlayerInfo; hello: boolean; pos: PosMsg | null; padSince: number | null; lastChat: number }
+interface Member { info: PlayerInfo; hello: boolean; did: string; pos: PosMsg | null; padSince: number | null; lastChat: number }
+
+interface Vote { target: string; by: string; yes: Set<string>; no: Set<string>; endsAt: number }
 
 interface Round {
   field: FiniteField;
@@ -101,8 +114,18 @@ export class RoomCore {
   readonly members = new Map<string, Member>();
   round: Round | null = null;
   private starting: number | null = null;
+  private vote: Vote | null = null;
+  /** Device ids kicked by a vote, and when they may come back. */
+  private bans = new Map<string, number>();
 
-  constructor(readonly id: string, private out: Out, private now: () => number = () => Date.now(), private rand: () => number = Math.random) {}
+  constructor(
+    readonly id: string,
+    private out: Out,
+    private now: () => number = () => Date.now(),
+    private rand: () => number = Math.random,
+    /** Asks the host to drop a connection (after a votekick). */
+    private kick: (cid: string) => void = () => {},
+  ) {}
 
   get count() { return this.members.size; }
 
@@ -113,7 +136,7 @@ export class RoomCore {
     if (this.members.size >= MAX_PLAYERS) { this.out(cid, { t: 'full' }); return false; }
     this.members.set(cid, {
       info: { id: cid, name: 'Player', color: '#ef5a6f', flag: 'classic', wins: 0 },
-      hello: false, pos: null, padSince: null, lastChat: 0,
+      hello: false, did: '', pos: null, padSince: null, lastChat: 0,
     });
     const players = [...this.members.values()].filter(m => m.hello).map(m => ({ ...m.info, pos: m.pos }));
     this.out(cid, { t: 'welcome', id: cid, room: this.id, players, round: this.round ? this.snap(this.round) : null, starting: this.starting });
@@ -125,6 +148,10 @@ export class RoomCore {
     if (!m) return;
     this.members.delete(cid);
     if (m.hello) this.out(null, { t: 'leave', id: cid });
+    if (this.vote) {
+      if (this.vote.target === cid) this.endVote(false);
+      else { this.vote.yes.delete(cid); this.vote.no.delete(cid); this.checkVote(); }
+    }
     const r = this.round;
     if (r && !r.over && r.players.has(cid)) {
       r.players.delete(cid);
@@ -147,6 +174,9 @@ export class RoomCore {
           flag: typeof msg.flag === 'string' && FLAG_ID.test(msg.flag) ? msg.flag : 'classic',
           wins: num(msg.wins) ? Math.max(0, Math.min(1e7, Math.floor(msg.wins))) : 0,
         };
+        if (typeof msg.did === 'string' && /^[a-z0-9-]{8,40}$/.test(msg.did)) m.did = msg.did;
+        const banned = m.did ? this.bans.get(m.did) ?? 0 : 0;
+        if (banned > this.now()) { this.out(cid, { t: 'kicked' }); this.leave(cid); this.kick(cid); return; }
         m.hello = true;
         this.out(null, { t: first ? 'join' : 'info', p: m.info });
         break;
@@ -175,6 +205,23 @@ export class RoomCore {
         this.checkEnd(r);
         break;
       }
+      case 'died': {
+        const r = this.round;
+        if (!r || r.over || !r.players.has(cid) || r.dead.has(cid)) return;
+        this.out(null, { t: 'out', id: cid });
+        this.teamDown(r);
+        break;
+      }
+      case 'votekick': this.startVote(cid, m, msg.target); break;
+      case 'ballot': {
+        const v = this.vote;
+        if (!v || cid === v.target || !m.hello) return;
+        v.yes.delete(cid); v.no.delete(cid);
+        (msg.yes === true ? v.yes : v.no).add(cid);
+        this.broadcastVote();
+        this.checkVote();
+        break;
+      }
       case 'chat': {
         const text = clean(msg.text, 140);
         const t = this.now();
@@ -186,9 +233,11 @@ export class RoomCore {
     }
   }
 
-  /** Call a few times a second: runs the start pads. */
+  /** Call a few times a second: runs the start pads and vote timers. */
   tick() {
     const t = this.now();
+    if (this.vote && t >= this.vote.endsAt) this.endVote(false);
+    for (const [did, until] of this.bans) if (until <= t) this.bans.delete(did);
     const r = this.round;
     const free = !r || (r.over && t >= r.freeAt);
     let held = -1;
@@ -204,7 +253,7 @@ export class RoomCore {
   private startRound() {
     const ids = [...this.members.values()].filter(m => m.hello).map(m => m.info.id);
     if (!ids.length) return;
-    const b = roomBoard(ids.length);
+    const b = roomBoard();
     const field = new FiniteField({ seed: Math.floor(this.rand() * 0xffffffff), ...b, randomSpawn: true });
     this.round = {
       field, players: new Set(ids), dead: new Set(), tiles: new Map(ids.map(id => [id, 0])),
@@ -229,11 +278,10 @@ export class RoomCore {
       if (!f.inside(x, y) || f.revealed(x, y) || f.flag(x, y) !== undefined) continue;
       const res = reveal(f, x, y);
       if (res.mine) {
-        r.dead.add(cid);
         r.exploded.push([x, y]);
         this.out(null, { t: 'reveal', cells: res.cells, by: cid });
         this.out(null, { t: 'boom', x, y, by: cid });
-        this.checkEnd(r);
+        this.teamDown(r);
         return;
       }
       if (!res.cells.length) continue;
@@ -258,6 +306,52 @@ export class RoomCore {
     this.out(null, { t: 'flag', x: tx, y: ty, owner: owner ?? null, by: cid });
   }
 
+  /** One player died, so the whole team goes down and the round is lost. */
+  private teamDown(r: Round) {
+    for (const id of r.players) r.dead.add(id);
+    this.end(r, false);
+  }
+
+  private startVote(cid: string, m: Member, target: unknown) {
+    if (this.vote || !m.hello || typeof target !== 'string' || target === cid) return;
+    const t = this.members.get(target);
+    if (!t || !t.hello || this.members.size < 3) return;
+    this.vote = { target, by: cid, yes: new Set([cid]), no: new Set(), endsAt: this.now() + VOTE_TIME * 1000 };
+    this.broadcastVote();
+    this.checkVote();
+  }
+
+  /** Yes votes needed: more than half of everyone except the target. */
+  private voteNeed() { return Math.floor((this.members.size - 1) / 2) + 1; }
+
+  private broadcastVote() {
+    const v = this.vote;
+    if (!v) return;
+    this.out(null, { t: 'vote', target: v.target, by: v.by, yes: v.yes.size, no: v.no.size, need: this.voteNeed(), left: Math.max(0, (v.endsAt - this.now()) / 1000) });
+  }
+
+  private checkVote() {
+    const v = this.vote;
+    if (!v) return;
+    const need = this.voteNeed();
+    const voters = this.members.size - 1;
+    if (v.yes.size >= need) this.endVote(true);
+    else if (v.yes.size + (voters - v.yes.size - v.no.size) < need) this.endVote(false);
+  }
+
+  private endVote(passed: boolean) {
+    const v = this.vote;
+    if (!v) return;
+    this.vote = null;
+    this.out(null, { t: 'voteend', target: v.target, passed });
+    if (!passed) return;
+    const m = this.members.get(v.target);
+    if (m?.did) this.bans.set(m.did, this.now() + KICK_BAN_MS);
+    this.out(v.target, { t: 'kicked' });
+    this.leave(v.target);
+    this.kick(v.target);
+  }
+
   private checkEnd(r: Round) {
     if (r.over) return;
     if (r.players.size === 0) { this.end(r, false); return; }
@@ -277,7 +371,7 @@ export class RoomCore {
       for (let x = 0; x < f.width; x++) for (let y = 0; y < f.height; y++)
         if (f.mine(x, y) && !f.revealed(x, y) && f.flag(x, y) === undefined) mines.push([x, y]);
     }
-    r.freeAt = t + (won ? 4500 : 3000 + (0.7 + mines.length * chainStep(mines.length)) * 1000);
+    r.freeAt = t + (won ? 4500 : 3000 + (REPLAY_TIME + 0.7 + mines.length * chainStep(mines.length)) * 1000);
     const alive = [...r.players].filter(id => !r.dead.has(id));
     this.out(null, { t: 'end', won, time: r.time, mvp, tiles: Object.fromEntries(r.tiles), mines, alive });
   }

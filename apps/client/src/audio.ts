@@ -56,6 +56,80 @@ function noise(dur: number, gain: number, cutoff: number) {
   src.start();
 }
 
+// ---------------------------------------------------------------------------
+// Music: generated loops. A calm one in the lobby, a tenser one during rounds.
+
+type Track = { bpm: number; chords: number[][]; bass: boolean };
+const TRACKS: Record<'lobby' | 'round', Track> = {
+  lobby: { bpm: 70, chords: [[60, 64, 67, 71], [57, 60, 64, 67], [53, 57, 60, 64], [55, 59, 62, 65]], bass: false },
+  round: { bpm: 112, chords: [[57, 60, 64], [53, 57, 60], [50, 53, 57], [52, 56, 59]], bass: true },
+};
+let musicGain: GainNode | null = null;
+let musicVolume = 0.35;
+let track: 'lobby' | 'round' | null = null;
+let wanted: 'lobby' | 'round' | null = null;
+let musicStep = 0;
+let musicNext = 0;
+let musicTimer: ReturnType<typeof setInterval> | null = null;
+
+const midi = (n: number) => 440 * Math.pow(2, (n - 69) / 12);
+
+function note(a: AudioContext, freq: number, at: number, dur: number, type: OscillatorType, gain: number, attack = 0.02) {
+  const o = a.createOscillator();
+  const g = a.createGain();
+  o.type = type;
+  o.frequency.value = freq;
+  g.gain.setValueAtTime(0.0001, at);
+  g.gain.exponentialRampToValueAtTime(gain, at + attack);
+  g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+  o.connect(g).connect(musicGain!);
+  o.start(at);
+  o.stop(at + dur + 0.05);
+}
+
+function scheduleMusic() {
+  const a = ac;
+  if (!a || !musicGain || !track || a.state !== 'running') return;
+  const t = TRACKS[track];
+  const eighth = 60 / t.bpm / 2;
+  if (musicNext < a.currentTime) musicNext = a.currentTime + 0.05;
+  while (musicNext < a.currentTime + 0.35) {
+    const chord = t.chords[Math.floor(musicStep / 8) % t.chords.length];
+    if (musicStep % 8 === 0) for (const n of chord) note(a, midi(n - 12), musicNext, eighth * 8, 'sine', 0.05, 0.4);
+    note(a, midi(chord[musicStep % chord.length] + 12), musicNext, eighth * 1.6, 'triangle', track === 'round' ? 0.035 : 0.03);
+    if (t.bass) note(a, midi(chord[0] - 24), musicNext, eighth * 0.8, 'square', 0.025, 0.005);
+    musicNext += eighth;
+    musicStep++;
+  }
+}
+
+export function setMusicVolume(v: number) {
+  musicVolume = v;
+  if (musicGain && ac) musicGain.gain.setTargetAtTime(track ? v * 0.8 : 0, ac.currentTime, 0.3);
+}
+
+/** Switches the music loop, fading between them. Starts after the first click (browsers need one). */
+export function setMusic(next: 'lobby' | 'round') {
+  if (next === wanted || !ac || !master) return;
+  wanted = next;
+  if (!musicGain) {
+    musicGain = ac.createGain();
+    musicGain.gain.value = 0;
+    musicGain.connect(master);
+    musicTimer ??= setInterval(scheduleMusic, 100);
+  }
+  const g = musicGain.gain, now = ac.currentTime;
+  g.cancelScheduledValues(now);
+  g.setTargetAtTime(0, now, 0.15);
+  setTimeout(() => {
+    if (wanted !== next) return;
+    track = next;
+    musicStep = 0;
+    musicNext = 0;
+    if (ac && musicGain) musicGain.gain.setTargetAtTime(musicVolume * 0.8, ac.currentTime, 0.6);
+  }, 450);
+}
+
 export const sfx = {
   unlock() { ctx(); },
   reveal(n: number) { tone(420 + Math.min(n, 30) * 18, 0.08, 'triangle', 0.18, 160); },

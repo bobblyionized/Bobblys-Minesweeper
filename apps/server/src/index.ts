@@ -1,8 +1,10 @@
 import { RoomCore, type ServerMsg } from '@bobbly/sim';
+import { handleAccounts } from './accounts';
 
 export interface Env {
   ROOMS: DurableObjectNamespace;
   REGISTRY: DurableObjectNamespace;
+  DB: D1Database;
 }
 
 const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, OPTIONS' };
@@ -11,6 +13,8 @@ const ROOM_ID = /^[a-z0-9-]{3,24}$/;
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
+    const account = await handleAccounts(req, env, url.pathname);
+    if (account) return account;
     if (req.method === 'OPTIONS') return new Response(null, { headers: CORS });
     if (url.pathname === '/api/rooms') {
       const res = await registry(env).fetch('https://registry/list');
@@ -45,7 +49,12 @@ export class Room implements DurableObject {
   async fetch(req: Request): Promise<Response> {
     this.roomId ||= req.headers.get('x-room') ?? 'room';
     this.colo ||= req.headers.get('x-colo') ?? '';
-    this.core ??= new RoomCore(this.roomId, (to, msg, except) => this.send(to, msg, except));
+    this.core ??= new RoomCore(this.roomId, (to, msg, except) => this.send(to, msg, except), undefined, undefined, cid => {
+      const ws = this.sockets.get(cid);
+      this.sockets.delete(cid);
+      try { ws?.close(4001, 'kicked'); } catch { /* already closed */ }
+      this.report(true);
+    });
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     server.accept();

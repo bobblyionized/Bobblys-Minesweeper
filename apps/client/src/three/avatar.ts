@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { bodyTex } from './textures';
 
 /** The player is a standing block with two eyes. */
 export const BW = 0.55;
@@ -23,7 +24,7 @@ export class Avatar {
   readonly group = new THREE.Group();
   private body = new THREE.Group();
   private cube: THREE.Mesh;
-  private mat = new THREE.MeshLambertMaterial();
+  private mat = new THREE.MeshLambertMaterial({ map: bodyTex() });
   private bubble: THREE.Mesh;
   private t = 0;
   private yaw = 0;
